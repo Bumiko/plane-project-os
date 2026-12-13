@@ -1,0 +1,14 @@
+[Unit]
+Description=Local project Pages for Plane Project OS
+
+[Socket]
+ListenStream=/run/plane-project-os-pages.sock
+SocketUser=planeproject
+SocketMode=0600
+Accept=yes
+# Four requests from the MCP service plus one operator call.
+MaxConnections=5
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

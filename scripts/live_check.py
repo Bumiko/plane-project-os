@@ -1,0 +1,354 @@
+"""Живая проверка слоя на настоящем Plane. Пишет ТОЛЬКО в песочницу MCPTEST.
+
+Защиты: песочница ищется по identifier и сверяется с известным UUID; любой другой проект —
+отказ до первой записи. Удаляются только задачи, созданные этим прогоном (по id).
+Лимит Plane (60/мин на токен) общий с живыми агентами — скрипт идёт через ограничитель.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+SANDBOX_IDENT = "MCPTEST"
+SANDBOX_ID = os.environ.get("PROJECT_OS_TEST_PROJECT_ID")
+WORKSPACE_ID = os.environ.get("PROJECT_OS_WORKSPACE_ID")
+RUN = uuid.uuid4().hex  # полный UUID: совпадение с чужими ключами исключено
+SRC = "live-check"
+
+os.environ.setdefault("PLANE_MCP_STATE_DIR", tempfile.mkdtemp(prefix="pma-live-"))
+# Лимит Plane 60/мин на токен общий с боевым MCP и живыми агентами — тесту достаётся малая часть.
+os.environ.setdefault("PLANE_MCP_RATE_PER_MIN", "15")
+
+from fastmcp import Client  # noqa: E402
+from plane_mcp.server import get_stdio_mcp  # noqa: E402
+
+from plane_project_os.http import PlaneHTTP  # noqa: E402
+from plane_project_os.layer import apply  # noqa: E402
+from plane_project_os.documents import DOC  # noqa: E402
+
+results: list[tuple[str, bool, str]] = []
+created: dict[str, str] = {}  # id → external_id: удаляем только то, что СОЗДАЛ этот прогон
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    results.append((name, ok, detail))
+    print(("PASS " if ok else "FAIL ") + name + (f" — {detail}" if detail and not ok else ""), flush=True)
+
+
+def sandbox(http: PlaneHTTP) -> str:
+    if not SANDBOX_ID or not WORKSPACE_ID:
+        sys.exit("Set PROJECT_OS_TEST_PROJECT_ID and PROJECT_OS_WORKSPACE_ID before running live tests")
+    body = http.ok(http.get("/projects/", per_page=100), "GET", "/projects/")
+    rows = body.get("results", body)
+    hits = [p for p in rows if p["identifier"] == SANDBOX_IDENT]
+    if len(hits) != 1 or hits[0]["id"] != SANDBOX_ID or str(hits[0].get("workspace")) != WORKSPACE_ID:
+        sys.exit("песочница MCPTEST не найдена или её id не совпал — ничего не пишу")
+    return SANDBOX_ID
+
+
+async def call(c: Client, name: str, args: dict):
+    res = await c.call_tool(name, args, raise_on_error=False)
+    text = "".join(getattr(b, "text", "") for b in res.content)
+    try:
+        data = json.loads(text[text.index("{"):]) if "{" in text else text
+    except ValueError:
+        data = text
+    return res.is_error, data
+
+
+RACE_CHILD = r"""
+import os, sys, time, json
+from plane_project_os.http import PlaneHTTP
+from plane_project_os.keys import ExtKey
+from plane_project_os.upsert import Upserter, build_fields
+pid, src, eid, start = sys.argv[1:5]
+while time.time() < float(start):
+    time.sleep(0.005)
+r = Upserter(PlaneHTTP.from_context()).run(ExtKey.of(pid, src, eid), build_fields(name="race " + eid))
+print(json.dumps({"status": r["status"], "id": (r.get("item") or {}).get("id")}))
+"""
+
+
+def race(pid: str, eid: str) -> list[dict]:
+    start = str(time.time() + 1.5)
+    env = {**os.environ, "PLANE_MCP_RATE_PER_MIN": "5"}  # общий state dir => общий flock
+    procs = [subprocess.Popen([sys.executable, "-c", RACE_CHILD, pid, SRC, eid, start], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+    results = []
+    for proc in procs:
+        try:
+            stdout, stderr = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        if proc.returncode or not stdout.strip():
+            # Report the exception type only. A sibling might still own a fixture.
+            kind = stderr.strip().splitlines()[-1].split(":")[0] if stderr.strip() else "no output"
+            results.append({"status": "child_failed", "id": None, "exit": proc.returncode,
+                            "kind": kind if kind.replace(".", "").isidentifier() else "unknown"})
+        else:
+            results.append(json.loads(stdout.strip().splitlines()[-1]))
+    return results
+
+
+async def check_documents(c, pid, task_id):
+    if pid != SANDBOX_ID or task_id not in created:
+        raise RuntimeError("проверка документов только на своих карточках MCPTEST")
+    key = "source/" + RUN
+    marker = "Фраза " + RUN[:12]
+    args = dict(project_id=pid, key=key, text=marker + "\nТест & проверка", title="Пример " + RUN)
+    _, doc = await call(c, "document_save", args)
+    if doc.get("status") == "created" and doc.get("id"):
+        created[doc["id"]] = key
+    check("создание документа в MCPTEST", doc.get("status") == "created" and doc.get("verified"), str(doc)[:300])
+    if doc.get("id") not in created:
+        return
+    iid = doc["id"]
+    _, got = await call(c, "document_read", dict(project_id=pid, key=key))
+    check("чтение расшифровки", got.get("text") == args["text"], str(got)[:300])
+    _, resp = await call(c, "task_search", dict(projects=[pid], text=marker, view="sources"))
+    check("поиск внутри текста", [i["id"] for i in resp.get("results", [])] == [iid], str(resp)[:300])
+    _, cite = await call(c, "task_cite", dict(project_id=pid, workitem_id=task_id, source_ids=[iid],
+                                             change={"reason": "live test", "group_id": RUN}))
+    check("ссылка задачи на источник", cite.get("verified") is True, str(cite)[:300])
+    _, timeline = await call(c, "item_history", dict(project_id=pid, workitem_id=task_id))
+    check("версия задачи с основанием", timeline.get("latest", 0) >= 3 and
+          timeline["versions"][0]["change"].get("source_ids") == [iid], str(timeline)[:160])
+    if timeline.get("latest", 0) >= 3:
+        _, restored = await call(c, "item_restore", dict(project_id=pid, workitem_id=task_id, revision=1,
+                                 expected_revision=timeline["latest"], fields=["priority"],
+                                 change={"reason": "live test undo"}))
+        check("возврат одного поля отдельной версией", restored.get("verified") and
+              restored.get("revision") == timeline["latest"] + 1, str(restored)[:160])
+    _, scan = await call(c, "project_review", dict(project_id=pid, action="scan"))
+    check("обзор проекта с историей", scan.get("status") == "reviewing" and scan.get("scanned", 0) >= 3,
+          str(scan)[:180])
+    if scan.get("run_id"):
+        _, receipt = await call(c, "project_review", dict(project_id=pid, action="complete",
+                                run_id=scan["run_id"], summary="Проверен возврат поля"))
+        _, reports = await call(c, "project_review", dict(project_id=pid, action="runs"))
+        check("отчёт прохода сохранён", receipt.get("status") == "complete" and
+              reports["runs"][0]["status"] == "complete")
+    upload = dict(project_id=pid, workitem_id=iid, filename="sample.txt", text=marker)
+    _, attached = await call(c, "document_attach", upload)
+    check("файл загружен и виден в Plane", attached.get("status") == "uploaded" and attached.get("verified"), str(attached)[:300])
+    if attached.get("verified"):
+        _, again = await call(c, "document_attach", upload)
+        check("повтор без дубля вложения", again.get("status") == "unchanged" and
+              again.get("attachment_id") == attached["attachment_id"], str(again)[:300])
+        error, data = await call(c, "workitem_attachment", dict(project_id=pid, workitem_id=iid,
+                                 action="read", attachment_id=attached["attachment_id"]))
+        check("файл скачан и содержимое совпало", not error and marker in str(data))
+
+
+async def check_pages(c, pid):
+    from plane_project_os import pages
+    if pid != SANDBOX_ID:
+        raise RuntimeError("MCPTEST only")
+    args = dict(action="create", project_id=pid, external_source=SRC, external_id=RUN,
+                name="MCPTEST " + RUN, description_html="<h2>Проверка Pages</h2><p>Текст &amp; данные " + RUN + "</p>")
+    err, doc = await call(c, "page", args)
+    made = not err and doc.get("status") == "created" and doc.get("verified")
+    check("нативная страница создана и перечитана", made, str(doc)[:240])
+    if not made:
+        raise RuntimeError("native page check failed")
+    try:
+        _, read = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=doc["id"]))
+        check("заголовок, HTML, Yjs и адрес /pages/", read.get("name") == args["name"]
+              and "Текст & данные " + RUN in read.get("text", "") and read.get("editor_binary")
+              and "/pages/" + doc["id"] in read.get("url", ""), str(read)[:220])
+        _, repeat = await call(c, "page", args)
+        check("повтор без дубля", repeat.get("status") == "unchanged" and repeat.get("id") == doc["id"], str(repeat))
+        args2 = dict(project_id=pid, page_id=doc["id"])
+        meta = dict(reason="MCPTEST: изменение по основанию", group_id=RUN, locator="test §1")
+        edit = dict(**args2, expected_version=read["version"], change=meta, description_html="<p>Версия 2</p>")
+        _, changed = await call(c, "page_edit", edit)
+        check("редактирование без смены UUID", changed.get("verified") and changed["id"] == doc["id"]
+              and changed.get("revision") == 2, str(changed)[:230])
+        _, conflict = await call(c, "page", dict(edit, action="update"))
+        check("устаревшая версия отклонена", conflict.get("status") == "conflict", str(conflict)[:160])
+        _, latest = await call(c, "page", dict(action="retrieve", **args2))
+        check("новый текст и редактор", latest.get("text") == "Версия 2" and latest.get("editor_binary"))
+        upload = dict(**args2, action="upload", filename="протокол.txt", text="Файл " + RUN,
+                      change=meta, expected_version=latest["version"])
+        _, sent = await call(c, "page_attachment", upload)
+        check("вложение в нативную страницу", sent.get("verified") and sent.get("revision") == 3,
+              str(sent)[:220])
+        if sent.get("verified"):
+            aid = sent["attachment"]["attachment_id"]
+            _, again = await call(c, "page_attachment", upload)
+            check("повтор файла без дубля", again.get("status") == "unchanged"
+                  and again["attachment"]["attachment_id"] == aid)
+            _, got = await call(c, "page_attachment", dict(**args2, action="read", attachment_id=aid))
+            import base64
+            check("байты вложения совпадают", got.get("verified") and
+                  base64.b64decode(got["data_base64"]) == upload["text"].encode())
+            _, stored = await call(c, "page", dict(**args2, action="retrieve"))
+            check("видимая ссылка и исходный текст", sent["attachment"]["url"] in stored["links"]
+                  and "Версия 2" in stored["text"] and "протокол.txt" in stored["text"])
+            _, log = await call(c, "page_history", dict(**args2, revision=2))
+            check("история и основание правки", log.get("change") == meta and "Версия 2" in log["description_html"])
+            _, back = await call(c, "page_restore", dict(**args2, revision=1, change=meta,
+                                                        expected_version=stored["version"]))
+            _, final = await call(c, "page", dict(**args2, action="retrieve"))
+            check("возврат создаёт четвёртую версию", back.get("revision") == 4 and
+                  final["text"] == read["text"] and len(final["attachments"]) == 1, str(back)[:150])
+        _, scan = await call(c, "project_review", dict(project_id=pid, action="scan"))
+        check("project_review видит Pages", any(x["id"] == doc["id"] for x in scan.get("pages", [])))
+        if scan.get("run_id"):
+            await call(c, "project_review", dict(project_id=pid, action="complete",
+                       run_id=scan["run_id"], summary="MCPTEST Pages"))
+        _, listing = await call(c, "page", dict(action="list", project_id=pid))
+        check("страница в списке ровно одна", [r["id"] for r in listing.get("results", [])
+              if r["external_id"] == RUN] == [doc["id"]], str(listing)[:200])
+    finally:
+        result = pages.exchange({"token": PlaneHTTP.from_context().headers["X-Api-Key"],
+                                 "workspace": PlaneHTTP.from_context().workspace, "args":
+                                 dict(action="cleanup_test", project_id=pid, external_id=RUN, page_id=doc["id"])})
+        check("очистка только своей страницы MCPTEST", result.get("status") == "clean", str(result))
+        _, after = await call(c, "page", dict(action="list", project_id=pid))
+        check("песочница чиста от страниц прогона", after.get("status") == "ok"
+              and not after.get("next_cursor") and not any(r["id"] == doc["id"] for r in after["results"]))
+
+
+async def main() -> None:
+    http = PlaneHTTP.from_context()
+    pid = sandbox(http)
+    mcp = apply(get_stdio_mcp())
+    async with Client(mcp) as c:
+        names = {t.name for t in await c.list_tools()}
+        check("каталог: 29 инструментов, свои на месте", len(names) == 29 and {"page", "page_attachment", "page_edit", "page_history", "page_restore", "project_guide", "task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite", "item_history", "item_restore", "project_review"} <= names,
+              str(sorted(names)))
+        await check_pages(c, pid)
+
+        k1 = f"{RUN}-1"
+        _, r = await call(c, "task_upsert", {"project_id": pid, "external_source": SRC, "external_id": k1,
+                                             "name": f"live {RUN} one", "priority": "high"})
+        ok = isinstance(r, dict) and r.get("status") == "created" and r.get("verified")
+        if not ok:
+            sys.exit(f"первое создание не прошло ({r}) — дальше не иду, чтобы не трогать чужое")
+        created[r["item"]["id"]] = k1
+        check("upsert: создание с проверкой", ok, str(r))
+        _, r2 = await call(c, "task_upsert", {"project_id": pid, "external_source": SRC, "external_id": k1,
+                                              "name": f"live {RUN} one", "priority": "high"})
+        check("upsert: повтор → unchanged", r2.get("status") == "unchanged", str(r2))
+        _, r3 = await call(c, "task_upsert", {"project_id": pid, "external_source": SRC, "external_id": k1,
+                                              "priority": "low"})
+        check("upsert: частичное обновление", r3.get("status") == "updated" and r3.get("verified")
+              and r3["item"]["name"] == f"live {RUN} one", str(r3))
+        item1 = r["item"]["id"] if ok else None
+
+        _, lk = await call(c, "workitem", {"action": "list", "project_id": pid, "external_source": SRC,
+                                           "external_id": k1})
+        check("workitem list по ключу → ровно эта задача",
+              [x["id"] for x in lk.get("results", [])] == [item1], str(lk)[:300])
+        err, up = await call(c, "workitem", {"action": "update", "project_id": pid, "workitem_id": item1,
+                                             "priority": "urgent"})
+        check("workitem update сверен", not err and up.get("verified") is True, str(up)[:300])
+        err, bad = await call(c, "workitem", {"action": "create", "project_id": pid, "name": "x"})
+        check("workitem create закрыт", err and bad.get("error") == "unsupported_on_ce", str(bad))
+        err, bad = await call(c, "update_work_item", {"project_id": pid, "work_item_id": item1, "external_id": "z"})
+        check("старое имя update_work_item закрыто", err and bad.get("error") == "legacy_name", str(bad))
+        err, bad = await call(c, "intake", {"action": "create", "project_id": pid, "name": "x"})
+        check("intake create закрыт", err and bad.get("error") == "unsupported_on_ce", str(bad))
+        err, bad = await call(c, "workitem", {"project_id": pid})
+        check("вызов без action — наша ошибка", err and bad.get("error") == "action_required", str(bad))
+
+        _, r = await call(c, "task_upsert", {"project_id": pid, "external_source": SRC, "external_id": f"{RUN}-2",
+                                             "name": f"live {RUN} two"})
+        if r.get("status") != "created" or not r.get("verified"):
+            check("вторая задача создана этим прогоном", False, str(r))
+            return
+        item2 = r["item"]["id"]
+        created[item2] = f"{RUN}-2"
+        _, rel = await call(c, "workitem_relation", {"action": "create", "project_id": pid, "workitem_id": item1,
+                                                     "relation_type": "relates_to", "workitem_ids": [item2]})
+        check("связь создана и видна с обеих сторон", rel.get("status") == "ok" and rel.get("applied") == [item2],
+              str(rel))
+        _, rel2 = await call(c, "workitem_relation", {"action": "create", "project_id": pid, "workitem_id": item1,
+                                                      "relation_type": "duplicate", "workitem_ids": [item2]})
+        check("молча отброшенная связь распознана", rel2.get("status") == "not_applied", str(rel2))
+        _, rl = await call(c, "workitem_relation", {"action": "list", "project_id": pid, "workitem_id": item2})
+        check("связи читаются", [x["issue_id"] for x in rl["relations"]["relates_to"]] == [item1], str(rl)[:300])
+
+        _, s = await call(c, "task_search", {"projects": [SANDBOX_IDENT], "text": RUN, "limit": 1})
+        page1 = [x["id"] for x in s.get("results", [])]
+        _, s2 = await call(c, "task_search", {"projects": [SANDBOX_IDENT], "text": RUN, "limit": 1,
+                                              "cursor": s.get("next_cursor") or ""})
+        both = page1 + [x["id"] for x in s2.get("results", [])]
+        check("поиск: 2 страницы по 1 = обе задачи", set(both) == {item1, item2} and len(both) == 2, f"{s} | {s2}")
+        _, sw = await call(c, "task_search", {"text": RUN, "limit": 5})
+        check("поиск по всему пространству (чтение)", {x["id"] for x in sw.get("results", [])} == {item1, item2},
+              str(sw)[:300])
+
+        await check_documents(c, pid, item1)
+
+    for n in range(2):
+        eid = f"{RUN}-race{n}"
+        outs = race(pid, eid)
+        for o in outs:
+            if o.get("status") in ("created", "unchanged") and o.get("id"):
+                created[o["id"]] = eid
+        statuses = sorted(o["status"] for o in outs)
+        ids = {o["id"] for o in outs}
+        check(f"гонка двух процессов #{n}: одна задача", statuses == ["created", "unchanged"] and len(ids) == 1,
+              str(outs))
+
+
+def entrypoint_check() -> None:
+    """Настоящая точка входа службы: stdio, каталог состояния, чистый stdout (только JSON-RPC)."""
+    from fastmcp.client.transports import StdioTransport
+
+    async def go():
+        env = {k: v for k, v in os.environ.items()}
+        transport = StdioTransport(command=os.path.join(os.path.dirname(sys.executable), "plane-project-os"),
+                                   args=["stdio"], env=env, cwd=os.getcwd())
+        async with Client(transport) as c:
+            return {t.name for t in await c.list_tools()}
+
+    names = asyncio.run(go())
+    check("точка входа stdio: 29 инструментов", len(names) == 29 and "page" in names, str(sorted(names)))
+
+
+def cleanup() -> None:
+    http = PlaneHTTP.from_context()
+    for iid, eid in sorted(created.items()):
+        path = f"/projects/{SANDBOX_ID}/work-items/{iid}/"
+        item = http.get(path).body or {}
+        src = DOC if eid == "source/" + RUN else SRC
+        if item.get("external_source") != src or item.get("external_id") != eid:
+            check(f"ключ при очистке {iid}", False)
+            print(f"cleanup {iid}: ключ не совпал ({item.get('external_source')}, {item.get('external_id')}) — не удаляю")
+            continue
+        resp = http.request("DELETE", path, write=True)
+        print(f"cleanup {iid}: {resp.status}", flush=True)
+        if resp.status != 204:
+            check(f"удаление {iid}", False, f"HTTP {resp.status}")
+    from plane_project_os.search import Search, _cache
+
+    _cache.clear()
+    page = Search(http).run(projects=[SANDBOX_IDENT], text=RUN, limit=100)
+    left = page["results"]
+    while page.get("next_cursor") and not left:
+        page = Search(http).run(projects=[SANDBOX_IDENT], text=RUN, limit=100, cursor=page["next_cursor"])
+        left.extend(page["results"])
+    check("песочница чиста от задач этого прогона", not left, str([x["id"] for x in left]))
+
+
+if __name__ == "__main__":
+    sandbox(PlaneHTTP.from_context())
+    try:
+        asyncio.run(main())
+        entrypoint_check()
+    finally:
+        cleanup()
+    bad = [r for r in results if not r[1]]
+    print(f"\n{len(results) - len(bad)}/{len(results)} PASS")
+    sys.exit(1 if bad else 0)

@@ -1,0 +1,29 @@
+# Plane Project OS
+
+Run projects in self-hosted Plane with AI agents and a traceable decision history. Start with the vision, the roadmap, and the work in progress. Use Pages for source material and the archive view for completed work.
+
+A decision can be traced from a meeting excerpt or PDF to a roadmap change and its affected tasks. The agent can report what changed, why, and which revisions show the change.
+
+## Quick start
+
+1. Use a self-hosted **Plane Community Edition 1.5.1** instance. Create a workspace, a project named **SKILLS**, and a test project named **MCPTEST**. Enable Pages in those projects and issue a Plane API token for an account with access.
+2. On the Plane host, follow [the installation guide](docs/install.md) to install the stdio MCP server and the Pages adapter. Set your URL and identifiers using [.env.example](.env.example).
+3. Run `python scripts/seed.py library` and `python scripts/seed.py demo` in the configured environment. The seed uses invented data. It does not overwrite existing pages. Connect your MCP client and call `project_guide(section="skill")`.
+4. Follow [the demo walkthrough](docs/demo.md). For recurring reviews, use [the scheduling guide](docs/scheduling.md) and its daily and nightly review prompt.
+
+The source and roadmap are regular Plane Pages. Page edits use the last-read version and retain the reason for the change. File uploads support up to 5 MiB for pages visible to the project. The history includes MCP writes and snapshots observed on reads. Changes made between observations in Plane's own editor may be absent from that history.
+
+## What is included
+
+- An MCP layer on Plane's official server, with project-scoped tools, task upsert, search, relations and request limits.
+- A host-side adapter for native CE Pages, including edits, attachments and revisions.
+- Three public templates for the project model, agent skill and reviewer. An installation stores them in its own Plane.
+- A sample project, review prompts and automated tests.
+
+## Origin and support
+
+The project grew out of a self-hosted workflow that used meeting notes, owner decisions, and research to keep projects current. It builds on [Plane Community Edition](https://github.com/makeplane/plane) and the [official Plane MCP server](https://github.com/makeplane/plane-mcp-server). Plane Project OS is an independent project. See [the upstream notes](docs/upstream.md) for the interface gap it addresses and the suggested upstream contribution.
+
+The adapter is tied to the internals of CE 1.5.1. Retest it before upgrading Plane. Other editions and versions are outside the tested setup. This repository ships a self-hosted service. For an MCP client that can only connect over HTTP, deploy an authenticated stdio-to-MCP gateway and use that gateway's URL.
+
+Licensed under AGPL-3.0-only. Dependencies keep their respective licenses. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

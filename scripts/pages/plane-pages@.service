@@ -1,0 +1,18 @@
+[Unit]
+Description=Plane CE local Pages adapter
+After=docker.service
+
+[Service]
+EnvironmentFile=/etc/plane-project-os/bridge.env
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/plane-project-os-pages/bridge.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RuntimeMaxSec=115
+MemoryMax=256M
+LimitCORE=0
