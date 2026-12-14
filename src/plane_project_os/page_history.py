@@ -50,6 +50,10 @@ def record(http, pid, out, args):
             write = out["status"] in ("created", "updated", "uploaded")
             change = dict(args.get("change") or {}) if write else {}
             kind = out["status"] if write else "observed"
+            if write:
+                change = history.stamped(change)
+                if args.get("operation"):
+                    change["append_receipt"] = args["operation"]
             if write and args.get("restore_revision"):
                 change["restored_from"] = args["restore_revision"]
                 kind = "restore"

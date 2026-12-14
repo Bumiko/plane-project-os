@@ -13,9 +13,13 @@ A decision can be traced from a meeting excerpt or PDF to a roadmap change and i
 
 The source and roadmap are regular Plane Pages. Page edits use the last-read version and retain the reason for the change. File uploads support up to 5 MiB for pages visible to the project. The history includes MCP writes and snapshots observed on reads. Changes made between observations in Plane's own editor may be absent from that history.
 
+## A working session
+
+After reading the guide, use `project_brief` for the current focus, `page_search` for decisions and `page(action="retrieve", key="roadmap", format="text")` to open a Page without looking up its UUID. Use `queue` and `queue/...` to hold ideas until someone commits to doing the work. [The workflow guide](docs/workflow.md) covers concurrent additions, batch previews, visibility warnings, task verification and legacy migrations.
+
 ## File import and navigation
 
-Use `plane-import <project-uuid> ./notes.txt --send` with the client and server at version 0.2.2. The client sends the file bytes directly to `page_import`. A connected agent can also supply a source page UUID and attachment UUID from the same project. See [the file and navigation examples](docs/demo.md). The server needs the importer extra for PDF extraction.
+Use `plane-import <project-uuid> ./notes.txt --send` with the client and server at version 0.3.0. The client sends the file bytes directly to `page_import`. A connected agent can also supply a source page UUID and attachment UUID from the same project. See [the file and navigation examples](docs/demo.md). The server needs the importer extra for PDF extraction.
 
 `page_index` previews or publishes a table of contents. It puts the vision and roadmap first and groups source links below them. Existing project Pages keep their URLs. Plane CE 1.5.1 restricts its page detail query to root pages, so this release leaves the native parent field untouched. The navigation Page uses Russian headings in this release.
 

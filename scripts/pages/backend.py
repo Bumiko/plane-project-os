@@ -144,6 +144,12 @@ def render_or_save(payload, p, user, pid):
                                 external_source="project-os-sha256", external_id=digest)
         href = file_info(asset)["url"]
         html = '<p><a href="' + href + '">' + escape(asset.attributes["name"]) + '</a></p>'
+    if a.get("operation") and payload.get("prepare"):
+        if not p.description_binary or len(p.description_html) + len(html) > 400000:
+            return {"status": "unsupported_append", "written": False}
+        return dict(status="ready", version=version(p), render=dict(
+            base=base64.b64encode(p.description_binary).decode(), append=True, name=p.name,
+            description_html=html, operation=a["operation"], heading=a["heading"], digest=a["digest"]))
     if version(p) != a["expected_version"]:
         return {**CONFLICT, "version": version(p)}
     if payload.get("prepare"):
@@ -153,6 +159,8 @@ def render_or_save(payload, p, user, pid):
         return dict(status="ready", render=dict(base=binary, append=bool(binary and asset), name=name,
                                                 description_html=html), asset_id=str(asset.id) if asset else None)
     fmt = payload["editor"]
+    if a.get("operation") and canonical(fmt["json"]) == canonical(p.description_json):
+        return {"status": "empty_append", "written": False}
     if not asset and name == p.name and canonical(fmt["json"]) == canonical(p.description_json):
         return dict(status="unchanged", verified=True, **snapshot(p, pid))
     update = PageBinaryUpdateSerializer(p, data=dict(description_html=fmt["html"],
@@ -210,7 +218,7 @@ def serve(payload):
     args = payload["args"]
     pid = str(UUID(args["project_id"]))
     action = args["action"]
-    if action not in ("list", "retrieve", "create", "cleanup_test", "attach", "update", "read_file", "inventory"):
+    if action not in ("list", "retrieve", "create", "cleanup_test", "attach", "update", "read_file", "inventory", "lookup", "search", "brief"):
         return DENIED
     user, _ = APIKeyAuthentication().validate_api_token(payload["token"])
     if not APIToken.objects.filter(token=payload["token"], user=user).filter(
@@ -235,6 +243,32 @@ def serve(payload):
     all_pages = Page.objects.filter(workspace_id=WORKSPACE, project_pages__project_id=pid,
                                     project_pages__deleted_at__isnull=True)
     visible = all_pages.filter(Q(owned_by=user) | Q(access=Page.PUBLIC_ACCESS), archived_at__isnull=True)
+    if action == "lookup":
+        matches = list(visible.filter(external_id=args["key"], external_source=args["external_source"])[:2])
+        if len(matches) != 1:
+            return {"status": "ambiguous" if matches else "not_found_or_denied"}
+        view.kwargs["page_id"] = str(matches[0].id)
+        if not ProjectPagePermission().has_permission(request, view):
+            return DENIED
+        return dict(status="ok", **snapshot(matches[0], pid))
+    if action == "search":
+        if args.get("cursor"):
+            visible = visible.filter(id__gt=UUID(args["cursor"]))
+        query = visible.order_by("id").defer("description_binary", "description_json", "description_stripped")
+        ids = list(query.values_list("pk", flat=True)[:201])
+        urls = {}
+        for f in FileAsset.objects.filter(workspace_id=WORKSPACE, project_id=pid, page_id__in=ids,
+                                         entity_type=FILE, is_uploaded=True, is_deleted=False):
+            urls.setdefault(f.page_id, []).append(BASE + f.asset_url)
+        return scan_text(query.filter(pk__in=ids).iterator(chunk_size=8), args, details, version, urls)
+    if action == "brief":
+        keys = ["vision", "roadmap", "rules", "queue", "limitations", "project-index", "current"]
+        query = visible.filter(external_source="project-os-pages", external_id__in=keys)
+        rows = list(query.defer("description_binary", "description_json")[:30])
+        if len(rows) == 30:
+            return {"status": "ambiguous"}
+        return dict(status="ok", results=[dict(**details(x), version=version(x),
+                    excerpt=brief_excerpt(x.description_html, x.external_id)) for x in rows])
     if action in ("list", "inventory"):
         size = min(100, max(1, int(args.get("per_page", 50))))
         if args.get("cursor"):

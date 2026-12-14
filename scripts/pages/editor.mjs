@@ -20,7 +20,7 @@ try {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   stage = "stdin_parse";
-  const {name, description_html, base, append} = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const {name, description_html, base, append, operation, digest, heading} = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   stage = "html_encode";
   let binary = encode(description_html, name);
   // Keep the CRDT lineage. An older browser must not merge the whole old text back as a second document.
@@ -30,12 +30,30 @@ try {
     Y.applyUpdate(doc, Buffer.from(base, "base64"));
     Y.applyUpdate(fresh, binary);
     stage = "merge";
+    let position = null;
+    if (operation) {
+      // The receipt travels in the same Yjs update as the insertion.
+      const ledger = doc.getMap("mcp-append-v1");
+      if (ledger.has(operation)) {
+        throw new Error(ledger.get(operation) === digest ? "already_applied" : "operation_conflict");
+      }
+      if (heading) {
+        const nodes = doc.getXmlFragment("default").toArray();
+        const marks = nodes.map((n, i) => ({n, i})).filter(({n}) => n.nodeName === "heading");
+        const matches = marks.filter(({n}) => n.toArray().map(t =>
+          t.toDelta().map(x => x.insert).join("")).join("").trim() === heading);
+        if (matches.length !== 1) throw new Error("heading_conflict");
+        const {n, i} = matches[0];
+        position = marks.find(m => m.i > i && m.n.getAttribute("level") <= n.getAttribute("level"))?.i;
+      }
+      ledger.set(operation, digest);
+    }
     doc.transact(() => {
       for (const field of append ? ["default"] : ["default", "title"]) {
         const dst = doc.getXmlFragment(field);
         const src = fresh.getXmlFragment(field);
         if (!append) dst.delete(0, dst.length);
-        dst.insert(dst.length, src.toArray().map(copyNode));
+        dst.insert(position ?? dst.length, src.toArray().map(copyNode));
       }
     });
     binary = Y.encodeStateAsUpdate(doc);
@@ -57,7 +75,7 @@ try {
                                        binary: Buffer.from(binary).toString("base64")}), () => process.exit(0));
 } catch (err) {
   // Return known codes only. Editor messages and stack traces can contain private content.
-  const code = ["title_mismatch", "empty_html"].includes(err.message) ? err.message
+  const code = ["title_mismatch", "empty_html", "already_applied", "operation_conflict", "heading_conflict"].includes(err.message) ? err.message
     : err instanceof RangeError ? "range_error"
     : err instanceof TypeError ? "type_error" : "conversion_failed";
   process.stdout.write(JSON.stringify({error: {stage, code}}), () => process.exit(0));

@@ -22,9 +22,10 @@ WORKSPACE_ID = os.environ.get("PROJECT_OS_WORKSPACE_ID")
 RUN = uuid.uuid4().hex  # полный UUID: совпадение с чужими ключами исключено
 SRC = "live-check"
 
-os.environ.setdefault("PLANE_MCP_STATE_DIR", tempfile.mkdtemp(prefix="pma-live-"))
+os.environ["PLANE_MCP_STATE_DIR"] = tempfile.mkdtemp(prefix="project-os-live-")
+os.environ["PLANE_MCP_HISTORY_DIR"] = os.path.join(os.environ["PLANE_MCP_STATE_DIR"], "history")
 # Лимит Plane 60/мин на токен общий с боевым MCP и живыми агентами — тесту достаётся малая часть.
-os.environ.setdefault("PLANE_MCP_RATE_PER_MIN", "15")
+os.environ["PLANE_MCP_RATE_PER_MIN"] = "15"
 
 from fastmcp import Client  # noqa: E402
 from plane_mcp.server import get_stdio_mcp  # noqa: E402
@@ -136,6 +137,26 @@ async def check_documents(c, pid, task_id):
         _, reports = await call(c, "project_review", dict(project_id=pid, action="runs"))
         check("отчёт прохода сохранён", receipt.get("status") == "complete" and
               reports["runs"][0]["status"] == "complete")
+    from plane_project_os import pages
+    from html import escape
+    _, dest = await call(c, "page", dict(project_id=pid, action="create", external_id=key,
+                       name="MCPTEST import & " + RUN, change={"reason": "test migration"},
+                       description_html="<pre><code>" + escape(args["text"]) + "</code></pre>"))
+    check("migration target created", dest.get("status") == "created", dest.get("status"))
+    if dest.get("status") == "created":
+        try:
+            pair = dict(project_id=pid, workitem_id=iid, page_id=dest["id"])
+            _, preview = await call(c, "document_migrate", pair)
+            check("migration preview", preview.get("status") == "preview", preview.get("status"))
+            if preview.get("plan"):
+                _, migrated = await call(c, "document_migrate", dict(pair, action="apply",
+                         plan=preview["plan"], change={"reason": "MCPTEST migration"}))
+                check("verified old document migration", migrated.get("verified"), migrated.get("status"))
+        finally:
+            clean = pages.exchange({"token": PlaneHTTP.from_context().headers["X-Api-Key"], "workspace": PlaneHTTP.from_context().workspace,
+                                    "args": dict(action="cleanup_test", project_id=pid, external_id=RUN,
+                                                 fixture="import", page_id=dest["id"])})
+            check("migration fixture cleanup", clean.get("status") == "clean")
     upload = dict(project_id=pid, workitem_id=iid, filename="sample.txt", text=marker)
     _, attached = await call(c, "document_attach", upload)
     check("файл загружен и виден в Plane", attached.get("status") == "uploaded" and attached.get("verified"), str(attached)[:300])
@@ -217,13 +238,31 @@ async def check_pages(c, pid):
             check("видимая ссылка и исходный текст", sent["attachment"]["url"] in stored["links"]
                   and "Версия 4" in stored["text"] and "протокол.txt" in stored["text"])
             _, log = await call(c, "page_history", dict(**args2, revision=2))
-            check("история и основание правки", log.get("change") == meta and "Версия 2" in log["description_html"])
+            check("история и основание правки", all(log.get("change", {}).get(k) == v for k, v in meta.items())
+                  and log["change"].get("connection") == sent.get("connection") and sent.get("connection") and "Версия 2" in log["description_html"])
             _, back = await call(c, "page_restore", dict(**args2, revision=1, change=meta,
                                                         expected_version=stored["version"]))
             _, final = await call(c, "page", dict(**args2, action="retrieve"))
             check("возврат создаёт шестую версию", back.get("revision") == 6 and
                   final["text"] == read["text"] and len(final["attachments"]) == 1, str(back)[:150])
             check("restore retains heading levels", "<h2" in final["description_html"])
+        _, by_key = await call(c, "page", dict(action="retrieve", project_id=pid, key=RUN,
+                                               external_source=SRC, format="text", limit=12))
+        check("page key and compact text", by_key.get("id") == doc["id"] and "description_html" not in by_key
+              and by_key.get("next_offset") == 12)
+        _, found = await call(c, "page_search", dict(project_id=pid, text="Текст & данные " + RUN))
+        check("page search via bridge", [r["id"] for r in found.get("results", [])] == [doc["id"]])
+        add = dict(**args2, change=meta, heading="Проверка Pages")
+        first = dict(**add, operation_id=RUN+"1", description_html="<p>Alpha-" + RUN + "</p>")
+        second = dict(**add, operation_id=RUN+"2", description_html="<p>Beta-" + RUN + "</p>")
+        replies = await asyncio.gather(call(c, "page_append", first), call(c, "page_append", second))
+        check("concurrent section append", all(v.get("verified") for _, v in replies),
+              str([v.get("status") for _, v in replies]))
+        _, repeat = await call(c, "page_append", first)
+        _, wrong = await call(c, "page_append", dict(first, description_html="<p>Different</p>"))
+        _, latest = await call(c, "page", dict(**args2, action="retrieve", format="text"))
+        check("append once, collision rejected", repeat.get("replay") and wrong.get("status") == "conflict"
+              and all(latest["text"].count(x + RUN) == 1 for x in ("Alpha-", "Beta-")))
         _, scan = await call(c, "project_review", dict(project_id=pid, action="scan"))
         check("project_review видит Pages", any(x["id"] == doc["id"] for x in scan.get("pages", [])))
         if scan.get("run_id"):
@@ -288,7 +327,7 @@ async def main() -> None:
     mcp = apply(get_stdio_mcp())
     async with Client(mcp) as c:
         names = {t.name for t in await c.list_tools()}
-        check("каталог: 31 инструмент, свои на месте", len(names) == 31 and {"page", "page_import", "page_index", "page_attachment", "page_edit", "page_history", "page_restore", "project_guide", "task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite", "item_history", "item_restore", "project_review"} <= names,
+        check("каталог: 38 инструмент, свои на месте", len(names) == 38 and {"page", "page_import", "page_index", "page_search", "page_append", "project_brief", "project_current", "task_batch", "document_migrate", "write_check", "page_attachment", "page_edit", "page_history", "page_restore", "project_guide", "task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite", "item_history", "item_restore", "project_review"} <= names,
               str(sorted(names)))
         await check_pages(c, pid)
         await check_import(c, pid)
@@ -349,10 +388,22 @@ async def main() -> None:
                                               "cursor": s.get("next_cursor") or ""})
         both = page1 + [x["id"] for x in s2.get("results", [])]
         check("поиск: 2 страницы по 1 = обе задачи", set(both) == {item1, item2} and len(both) == 2, f"{s} | {s2}")
-        _, sw = await call(c, "task_search", {"text": RUN, "limit": 5})
-        check("поиск по всему пространству (чтение)", {x["id"] for x in sw.get("results", [])} == {item1, item2},
+        _, sw = await call(c, "task_search", {"projects": [pid], "text": RUN, "limit": 5})
+        check("поиск в песочнице", {x["id"] for x in sw.get("results", [])} == {item1, item2},
               str(sw)[:300])
 
+        _, warning = await call(c, "write_check", dict(text="tester@example.org"))
+        check("privacy preflight", warning.get("warnings") == ["email"] and not warning["written"])
+        rows = [dict(external_source=SRC, external_id=k1, description="Test " + RUN)]
+        request = dict(project_id=pid, records=rows, change={"reason": "live description"})
+        _, plan = await call(c, "task_batch", request)
+        _, batch = await call(c, "task_batch", dict(request, action="apply", plan=plan["plan"]))
+        check("batch with verified task text", batch.get("verified") and batch["results"][0]["text_sha256"]
+              == __import__("hashlib").sha256(("Test " + RUN).encode()).hexdigest())
+        _, brief = await call(c, "project_brief", dict(project_id=pid))
+        check("brief and stamp", "skill_version" in brief and len(brief.get("current", [])) >= 2)
+        _, current = await call(c, "project_current", dict(project_id=pid))
+        check("current preview", current.get("count", 0) >= 2 and RUN in current["description_html"])
         await check_documents(c, pid, item1)
 
     for n in range(2):
@@ -379,7 +430,7 @@ def entrypoint_check() -> None:
             return {t.name for t in await c.list_tools()}
 
     names = asyncio.run(go())
-    check("точка входа stdio: 31 инструмент", len(names) == 31 and "page" in names, str(sorted(names)))
+    check("точка входа stdio: 38 инструмент", len(names) == 38 and "page" in names, str(sorted(names)))
 
 
 def cleanup() -> None:

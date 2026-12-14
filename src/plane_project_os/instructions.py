@@ -5,10 +5,10 @@
 """
 
 START = ("Plane Project OS: start project work with project_guide(section='skill'). "
-         "Documents belong in Pages, tasks in Work Items. Read-only questions never authorize writes.")
+         "Use project_brief and page_search. Documents belong in Pages, tasks in Work Items. Read-only questions never authorize writes.")
 
 INSTRUCTIONS = """Plane Project OS (Plane Community Edition 1.5.1, self-hosted). Rules for agents:
-1. Create work items ONLY with task_upsert (external_source + external_id + project_id). external_source
+1. Use task_upsert or an approved task_batch (external_source + external_id + project_id). external_source
    is the source system, not the agent. workitem create is closed.
 2. Find work across projects with task_search (compact rows, cursor). PQL, workitem count and
    workspace-wide lists do not work here.
@@ -38,7 +38,10 @@ INSTRUCTIONS = """Plane Project OS (Plane Community Edition 1.5.1, self-hosted).
     inspect revisions. Missing reasons must be reported, never guessed. After writes verify and report
     numbered BEFORE → AFTER, why, link, revision. Only use item_restore on explicit owner instruction.
 11. For recurring checks use project_review scan/page, reconcile evidence and finish complete or partial.
-    Never hide partial coverage. Read runs to answer questions about previous passes."""
+    Never hide partial coverage. Read runs to answer questions about previous passes.
+12. Use project_brief, page_search and page retrieve by key. queue and queue/... hold proposals.
+    Only committed work goes in tasks. Preview write_check before sharing. Verify project audience.
+    Refresh project_guide if skill_version differs from the version read. Never blindly repeat a write."""
 
 NOTE_FOR = {
     "workitem": "Plane Project OS: create is closed for agents — use task_upsert. Old tool names (create_work_item, "

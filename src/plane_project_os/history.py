@@ -1,6 +1,7 @@
 """История наблюдаемых состояний карточек. Отдельная БД, журнал upsert не изменяется."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import os
 import sqlite3
@@ -14,6 +15,13 @@ from plane_project_os import state
 FIELDS = ("name", "description_html", "priority", "state", "labels", "assignees", "parent",
           "start_date", "target_date", "external_source", "external_id", "sequence_id")
 CHUNK = 12000
+
+
+connection = ContextVar("mcp_connection", default="")
+
+
+def stamped(meta):
+    return {**(meta or {}), "connection": connection.get()} if connection.get() else (meta or {})
 
 
 def now():
@@ -86,7 +94,7 @@ def record(http, item, origin="observed", meta=None):
         if not previous and origin == "observed":
             origin = "baseline"
         db.execute("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?)",
-                   (*params, rev, now(), origin, encode(meta or {}), body, item.get("updated_at")))
+                   (*params, rev, now(), origin, encode(stamped(meta) if origin not in ("observed", "baseline") else meta or {}), body, item.get("updated_at")))
         return rev
 
 

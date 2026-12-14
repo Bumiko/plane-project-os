@@ -182,7 +182,8 @@ FORBIDDEN_UPDATE_ARGS = {
 # Наши инструменты (регистрируются слоем) — всегда видимы.
 OWN_TOOLS = ("task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite",
              "item_history", "item_restore", "project_review", "project_guide", "page_edit", "page_history",
-             "page_restore", "page_attachment", "page_import", "page_index")
+             "page_restore", "page_attachment", "page_import", "page_index",
+                  "page_search", "page_append", "project_brief", "project_current", "task_batch", "document_migrate", "write_check")
 
 # Параметры, которые CE не поддерживает ни в одном действии.
 UNSUPPORTED_ARGS = {

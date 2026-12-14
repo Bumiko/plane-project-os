@@ -91,6 +91,9 @@ def _scan(http, pid, since):
         if not key:
             key = {"видение": "vision", "roadmap": "roadmap"}.get(name, "")
         p["key"] = key
+        p["role"] = ("topic" if key.startswith("queue/") else "source" if key.startswith("source/") else
+                     key if key in ("vision", "roadmap", "current", "queue", "rules", "limitations",
+                                    "project-index") else "other")
         p["flags"] = []
         if key:
             found.add(key)
@@ -101,7 +104,7 @@ def _scan(http, pid, since):
         p["sources"] = sorted({sources[u.rstrip("/")] for u in p.pop("links") if u.rstrip("/") in sources})
         if key in documents.TITLES and not p["sources"]:
             p["flags"].append("no_source_link")
-        if key != "project-index":
+        if key not in ("project-index", "current") and p["role"] != "source":
             used.update(p["sources"])
     with history.database() as db:
         for iid, r in items.items():
@@ -112,7 +115,7 @@ def _scan(http, pid, since):
                              (http.root, pid, iid, r["revision"])).fetchone()
             meta = json.loads(row["meta"])
             if r["key"]:
-                found.add(r["key"])
+                r["flags"].append("legacy_document")
             if not since or row["at"] >= since:
                 r["flags"].append("baseline" if not since else "changed")
                 if row["origin"] == "observed":
@@ -133,6 +136,10 @@ def _scan(http, pid, since):
     for p in native:
         if p["id"] in sources.values() and p["id"] not in used:
             p["flags"].append("unused_source")
+    active = [row for row in items.values() if not row["key"] and not row["closed"]]
+    if len(active) > 4:
+        for row in active:
+            row["flags"].append("review_focus")
     return {"scanned": len(items), "missing": sorted(set(documents.TITLES) - found),
             "since": since, "rows": list(items.values()), "page_count": len(native), "pages": native}
 

@@ -56,3 +56,45 @@ def page_text_fields(html, attachment_urls=(), include_text=False):
     if include_text:
         fields["text"] = text
     return fields
+
+
+def scan_text(rows, args, details, version, urls):
+    """One bounded segment. Continue after the last inspected row, even with zero hits."""
+    text = args["text"]
+    hits = []
+    scanned = size = 0
+    last = None
+    more = False
+    import re
+    pattern = re.compile(re.escape(text), re.IGNORECASE)
+    for row in rows:
+        if len(hits) >= args["limit"] or scanned >= 200 or size >= 8_000_000:
+            more = True
+            break
+        last = str(row.id)
+        scanned += 1
+        html = row.description_html or ""
+        size += len(html.encode())
+        body = " ".join(ExtractText(html, urls.get(row.id, ())).text().split())
+        match = pattern.search(body)
+        if match or pattern.search(row.name) or pattern.search(row.external_id or ""):
+            start = max(0, match.start() - 90) if match else 0
+            end = match.end() + 110 if match else 200
+            hits.append(dict(**details(row), snippet=body[start:end], matched="text" if match else "metadata",
+                             version=version(row)))
+    return dict(status="ok", scanned=scanned, results=hits, next_cursor=last if more else None)
+
+
+def brief_excerpt(html, key):
+    import re
+    lines = [line.strip() for line in ExtractText(html or "", ()).text().splitlines() if line.strip()]
+    labels = {"vision": "цель|goal|purpose", "roadmap": "текущий этап|сейчас|current stage|current phase",
+              "queue": "ждёт владельца|ждет владельца|нужно решение|waiting for owner|owner decisions",
+              "rules": "главный источник|source of truth"}
+    if key not in labels:
+        return ""
+    for i, line in enumerate(lines):
+        marker = re.match(r"^(?:" + labels[key] + r")(?:\s*[:—-]\s*|$)", line, re.I)
+        if marker:
+            return (line[marker.end():] or (lines[i+1] if i+1 < len(lines) else ""))[:350]
+    return ""

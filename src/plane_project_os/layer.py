@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import secrets
 import json
 from typing import Annotated, Any
 
@@ -42,8 +44,26 @@ from plane_project_os.upsert import Upserter, build_fields, compare, item_lock_n
 logger = get_logger(__name__)
 
 KEY_FIELDS = ("external_id", "external_source")
-VERIFY_FIELDS = ("name", "priority", "state", "parent", "start_date", "target_date", "labels", "assignees")
+VERIFY_FIELDS = ("name", "description_html", "priority", "state", "parent", "start_date", "target_date", "labels", "assignees")
 CALL_CONCURRENCY = 6
+_SESSION_SALT = secrets.token_bytes(16)
+
+
+def _write(name, args):
+    action = args.get("action")
+    if name in ("task_batch", "document_migrate"):
+        return action == "apply"
+    if name in ("project_current", "page_index"):
+        return action == "publish"
+    if name == "project_review":
+        return action in ("scan", "complete", "partial")
+    if name in caps.OWN_TOOLS:
+        return name in ("page_edit", "page_restore", "page_import", "page_append", "document_save",
+                        "document_attach", "task_upsert", "task_cite", "item_restore") or (
+                            name == "page_attachment" and action == "upload")
+    return action in ("create", "update", "delete", "manage_label", "manage_assignee", "upload",
+                      "archive", "unarchive", "manage_workitems", "transfer_workitems", "add_to_project",
+                      "remove_from_project", "change_project_role", "upload_from_url")
 
 
 def _err(code: str, why: str, instead: str = "", **extra: Any) -> ToolError:
@@ -94,6 +114,8 @@ def _narrow(tool: Tool) -> Tool:
         params["properties"]["expected_version"] = {"type": "string", "description": "Required on update"}
         params["properties"]["change"] = {"type": "object", "additionalProperties": {"type": "string"},
                                           "description": "reason, author, agent, locator, group_id"}
+        params["properties"].update(key={"type": "string"}, format={"enum": ["both", "text", "html"]},
+                                    offset={"type": "integer"}, limit={"type": "integer"})
         params["required"] = ["action", "project_id"]
     return tool.model_copy(update={"description": START + "\n" + desc, "parameters": params})
 
@@ -136,7 +158,34 @@ class CapabilityGate(Middleware):
         if self._sem is None:
             self._sem = anyio.Semaphore(CALL_CONCURRENCY)
         async with self._sem:
-            return await self._dispatch(context, call_next)
+            from . import pages, workflow
+            name = context.message.name
+            args = dict(getattr(context.message, "arguments", None) or {})
+            writing = _write(name, args)
+            if not writing and name != "project_brief":
+                return await self._dispatch(context, call_next)
+            try:
+                session = context.fastmcp_context.session_id or "shared"
+            except (AttributeError, RuntimeError, ValueError):
+                session = "shared"
+            stamp = hashlib.sha256(_SESSION_SALT + session.encode()).hexdigest()[:20]
+            token = history.connection.set(stamp)
+            try:
+                result = await self._dispatch(context, call_next)
+                data = _payload(result)
+                if not isinstance(data, dict):
+                    data = {"result": data}
+                data = {**data, "skill_version": await _thread(pages.skill_stamp)}
+                if writing:
+                    data["connection"] = stamp
+                    fields = ("name", "title", "description_html", "description", "text", "records",
+                              "comment_html", "transcript", "filename")
+                    alerts = workflow.warnings(" ".join(str(args.get(k) or "") for k in fields))
+                    if alerts:
+                        data["visibility_warnings"] = alerts
+                return _result(data)
+            finally:
+                history.connection.reset(token)
 
     async def _dispatch(self, context: MiddlewareContext, call_next):
         name = context.message.name
@@ -332,7 +381,7 @@ async def _thread(fn):
 # --- свои инструменты ---------------------------------------------------------------------
 
 UPSERT_DESC = """Create or update ONE work item identified by its external key, with duplicate protection.
-This is the ONLY way for agents to create work items (workitem create is closed).
+For an approved group use task_batch, which invokes the same upsert. workitem create is closed.
 
 Include change (reason, author, agent, locator, group_id, stage, plan_version, kind as strings) and source_ids
 where known. Use task_cite for visible links. Verify and report numbered before → after with revision.
@@ -342,8 +391,8 @@ use the same key. If an item with the key exists, only the fields you pass are c
 
 Result `status` and what to do:
 - created / updated / unchanged — done. `verified`: true = re-read matched, false = see `mismatch`,
-  null = nothing checkable was passed (e.g. only description);
-  `checked_fields` / `unchecked_fields` say what was actually compared (description is never compared).
+  null = no fields were supplied for comparison.
+  `checked_fields` / `unchecked_fields` say what was actually compared (description text and links are compared).
 - created_unverified / updated_unverified — the write WAS accepted, only the check read failed. Do not redo it.
 - update_outcome_unknown — no answer to an update; it may still land. Writes to this item are blocked
   for `retry_after` seconds; after that the same call re-reads and applies only what differs.
@@ -352,7 +401,7 @@ Result `status` and what to do:
 - outcome_unknown, ambiguous, conflict — STOP. Nothing will be written for this key until a human
   resolves it on the server; report it, never work around it with another key.
 - invalid / error — fix the arguments or report.
-Passing description always rewrites it (cannot be compared). labels / assignees REPLACE the whole set.
+text_sha256 covers extracted description text, links_sha256 covers links. labels / assignees REPLACE the whole set.
 Fields: name (required to create), description (plain text) or description_html, priority
 (urgent/high/medium/low/none), state (UUID), labels / assignees (UUID lists),
 parent (UUID or null), start_date / target_date (YYYY-MM-DD or null)."""
@@ -365,7 +414,7 @@ projects (identifiers like DEMO or UUIDs), state_groups (backlog/unstarted/start
 states (UUIDs), labels (names or UUIDs; item must have all), priorities, assignees (UUIDs; any),
 external_source, parent (UUID), updated_since (ISO datetime).
 view: all (default), vision, roadmap, current (open tasks), archive (completed and cancelled tasks),
-sources or documents (all three document types). current/archive exclude documents. Text searches
+sources or documents (legacy cards only, use page_search for native Pages). current/archive exclude documents. Text searches
 document views include their contents. Set in_body=true for descriptions in other views. Files are
 searchable when their text was imported into the document. Follow next_cursor even for empty pages.
 Returns compact rows (ident, id, name, state, group, priority, labels, external key, updated_at) and
@@ -392,6 +441,57 @@ def _document_call(fn, *args):
 
 def register_own_tools(mcp: FastMCP) -> None:
     from . import pages, page_history as journal, page_import as importer, page_index as navigation
+
+    from . import workflow
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    def page_search(project_id: str, text: str, cursor: str = "", limit: int = 20) -> dict:
+        """Search visible native Pages by words in title, key or extracted text. Returns snippets.
+        Follow next_cursor even on an empty result. Open by key or id with page retrieve."""
+        return _document_call(pages.search, project_id, text, cursor, limit)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    def project_brief(project_id: str) -> dict:
+        """Start a project session. Goal, stage, owner questions, rules, links and up to five open tasks.
+        Missing excerpts are not inferred. Continue next_task_cursor via task_search(view=current)."""
+        return _document_call(workflow.brief, project_id)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    def write_check(text: str) -> dict:
+        """Before sharing, flag possible email, IP or phone in text without saving or echoing it.
+        Check actual audience and redact sensitive data even if this heuristic finds nothing."""
+        return workflow.write_check(text)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+    def page_append(project_id: str, page_id: str, operation_id: str, description_html: str,
+                    change: dict[str, str], heading: str = "") -> dict:
+        """Insert a fragment at end or under one exact top-level heading, before the next peer.
+        Give each addition a stable operation_id. Replay means already applied, re-read for current state.
+        Stop on conflict or unknown outcome. No need to resend existing content."""
+        return _document_call(pages.append, project_id, page_id, operation_id, description_html, change, heading)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    def project_current(project_id: str, action: str = "preview", expected_version: str = "",
+                        change: dict[str, str] | None = None) -> dict:
+        """Preview or publish a generated project-visible Current Page from task_search(view=current).
+        Snapshot, refresh after task changes. Publish requires change.reason, current version for edits."""
+        return _document_call(workflow.current, project_id, action, expected_version, change)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    def task_batch(project_id: str, records: list[dict[str, str]], change: dict[str, str],
+                   action: str = "preview", plan: str = "", offset: int = 0) -> dict:
+        """Preview 1..50 task upserts in one project. Each needs external_source and external_id.
+        Fields: name (allows creation), state UUID, priority, description or description_html, start_date,
+        target_date. To apply send action=apply, same records/change and returned plan. Three per call.
+        Continue at next_offset. Stop and inspect on stopped or uncertain outcome. Never retry blindly."""
+        return _document_call(workflow.batch, project_id, records, change, action, plan, offset)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    def document_migrate(project_id: str, workitem_id: str, page_id: str, action: str = "preview",
+                         plan: str = "", change: dict[str, str] | None = None) -> dict:
+        """Preview a legacy document and matching visible Page. Only with explicit approval, apply with
+        plan and change.reason to mark cancelled and append a link. Never deletes. Review differences."""
+        return _document_call(workflow.migrate, project_id, workitem_id, page_id, action, plan, change)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     def project_guide(section: str = "skill") -> dict:

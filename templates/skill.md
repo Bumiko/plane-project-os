@@ -15,3 +15,11 @@ Import original files with page_import from a same-project attachment or through
 Use page_index in preview mode for grouped navigation. Publish or refresh it only when authorized. Reference pages directly for evidence. The index links support navigation and do not count as proof of a decision.
 
 Prefer source/session-, source/report-, source/repo- or source/meeting- keys for new sources of the corresponding type. Keep existing IDs. For bulk text checks, compare text_sha256 in page list, follow next_cursor, and retrieve only the mismatches. Report the conversion stage and reason when an edit is refused.
+
+After reading project_guide, store its version. Open project_brief and the project's rules Page. Reload the guide before a series of writes and when skill_version changes. Use page_search for native content and page retrieve by key with format=text or html. Read all slices with the first expected_version. Give each addition a stable operation_id for page_append. Re-read after conflicts, replay or uncertain writes.
+
+Before a migration, present the proposed layout, estimated volume and samples for approval. Bring in cited evidence first. Keep code and code-specific contracts in the repository. Capture project decisions in Plane and exceptions on rules. Run write_check on proposed shared text and examine the actual audience. Never rely on heuristics alone.
+
+Use explicit lines starting with Goal, Current stage, Waiting for owner and Source of truth followed by a colon and the short answer on vision, roadmap, queue and rules respectively. Put proposals in queue or queue/topic. Keep reference-only findings in limitations. A task needs a decision, a result, an acceptance check, whose turn it is and the date or an explicit unscheduled status. Aim for two to four active tasks without automatically cancelling or inventing work.
+
+Use project_current preview and publish only when authorized to refresh the generated snapshot of current work. Use task_search for live data. Never migrate legacy cards by default. Review document_migrate previews with the owner. For a group of authorized upserts, check task_batch preview, use the same plan and continue at next_offset. Stop on uncertain results. Check stored text and links independently. Preserve audit reasons and add a correction as a comment if needed.

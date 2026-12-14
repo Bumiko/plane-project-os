@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import time
 from html import escape
+import hashlib
 from typing import Any, Callable
 
 from plane_project_os import state, history
@@ -40,7 +41,16 @@ from plane_project_os.keys import ExtKey, KeyError_, Lookup, find_by_key, scan_p
 FIELDS = ("name", "description_html", "priority", "state", "labels", "assignees", "parent",
           "start_date", "target_date")
 SET_FIELDS = ("labels", "assignees")
-UNCHECKABLE = ("description_html",)  # Plane нормализует HTML — сравнение ненадёжно
+
+
+def description_summary(html):
+    from .documents import Content
+    parsed = Content(html or "")
+    text = parsed.text.replace("\r\n", "\n").replace("\r", "\n")
+    return {"text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "links_sha256": hashlib.sha256(history.encode(parsed.links).encode()).hexdigest()}
+
+
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 RECONCILE_DELAYS = (2.0, 4.0, 8.0)
 OPERATOR_HINT = ("оператор на сервере: plane-project-os-admin show | release "
@@ -93,8 +103,12 @@ def compare(requested: dict, item: dict) -> tuple[dict, list[str], list[str]]:
     checked: list[str] = []
     unchecked: list[str] = []
     for f, want in requested.items():
-        if f in UNCHECKABLE:
-            unchecked.append(f)
+        if f == "description_html":
+            checked.append(f)
+            actual = description_summary(item.get(f)) if f in item else None
+            target = description_summary(want)
+            if target != actual:
+                mismatch[f] = {"want": target, "have": actual}
             continue
         checked.append(f)
         have = item.get(f)
@@ -115,6 +129,8 @@ def _verdict(status: str, item: dict, requested: dict, **extra: Any) -> dict:
     mismatch, checked, unchecked = compare(requested, item)
     # verified: True — все проверяемые поля совпали; False — есть расхождение; None — проверять было нечего
     verified = (not mismatch) if checked else (False if mismatch else None)
+    if "description_html" in requested and "description_html" in item:
+        extra.update(description_summary(item["description_html"]))
     return {"status": status, "item": _brief(item), "verified": verified, "mismatch": mismatch,
             "checked_fields": checked, "unchecked_fields": unchecked, **extra}
 
@@ -203,7 +219,9 @@ class Upserter:
                 if verdict is not None:
                     return verdict
             mismatch, _, unchecked = compare(changes, current)
-            if not mismatch and not unchecked:
+            # Formatting-only edits are real edits even when text and links match.
+            formatting = ("description_html" in changes and changes["description_html"] != current.get("description_html"))
+            if not mismatch and not unchecked and not formatting:
                 return _verdict("unchanged", current, changes, note=note)
             try:
                 resp = self.http.request("PATCH", path, json=changes, write=True)

@@ -75,12 +75,12 @@ async def run(mode):
         link = f'<a href="{escape(source, quote=True)}">Garden kickoff</a>'
         await save(
             client, project_id, "vision", "Community garden · Vision",
-            f"<p>Open the garden to neighbors with a supervised tour in June. A successful first visit "
+            f"<p>Goal: Open the garden to neighbors with a supervised tour in June. A successful first visit "
             f"has safe access and a volunteer guide. Source: {link}.</p>",
         )
         await save(
             client, project_id, "roadmap", "Community garden · Roadmap",
-            f"<p>First, confirm gate access. Next, agree a tour date and assign a volunteer. "
+            f"<p>Current stage: Confirm gate access. Next, agree a tour date and assign a volunteer. "
             f"Accept the opening milestone after the first supervised visit. Source: {link}.</p>",
         )
 

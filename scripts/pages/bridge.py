@@ -47,6 +47,9 @@ def convert(cmd, data):
         if stage not in ("stdin_read", "stdin_parse", "html_encode", "base_decode", "merge", "verify", "render"):
             stage = "editor"
         code = error.get("code")
+        if code in ("already_applied", "operation_conflict", "heading_conflict"):
+            return None, {"status": "unchanged" if code == "already_applied" else "conflict",
+                          "reason": code, "written": False}
         conversion = {
             "stdin_read": "Editor could not finish reading the input stream",
             "stdin_parse": "Editor received incomplete or invalid JSON on stdin",
@@ -103,6 +106,8 @@ def prepare(payload):
             if preliminary.get("status") != "ready":
                 return None, preliminary
             data = preliminary["render"]
+            if args.get("operation"):
+                args["expected_version"] = preliminary["version"]
             if action == "attach":
                 request["asset_id"] = preliminary["asset_id"]
         # Container gets only title/body. Never pass it the API token or project data.
@@ -113,6 +118,8 @@ def prepare(payload):
             "makeplane/plane-live:v1.5.1", "--input-type=module", "-e", (HERE / "editor.mjs").read_text()
         ], data)
         if error:
+            if error.get("reason") == "already_applied":
+                error.update(id=args["page_id"], version=preliminary["version"], replay=True)
             return None, error
     return db, request
 

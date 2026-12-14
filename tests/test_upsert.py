@@ -233,9 +233,10 @@ def test_failed_check_read_does_not_hide_write(plane, pid, http_client, monkeypa
     assert r["status"] == "created_unverified" and r["written"] is True and r["item_id"]
 
 
-def test_description_is_reported_unchecked(plane, pid, http_client):
+def test_description_is_verified(plane, pid, http_client):
     r = up(http_client).run(ExtKey.of(pid, "repo", "desc"), build_fields(name="x", description="текст"))
-    assert r["unchecked_fields"] == ["description_html"] and "name" in r["checked_fields"]
+    assert not r["unchecked_fields"] and "description_html" in r["checked_fields"]
+    assert len(r["text_sha256"]) == 64 and r["verified"]
 
 
 def test_null_string_clears_parent(plane, pid, http_client):
@@ -340,8 +341,9 @@ def test_check_read_with_garbage_body(plane, pid, http_client):
         up(http_client)._get(key, iid)
 
 
-def test_nothing_checkable_is_not_verified_true(plane, pid, http_client):
+def test_description_only_verified_and_idempotent(plane, pid, http_client):
     key = ExtKey.of(pid, "repo", "onlydesc")
     up(http_client).run(key, build_fields(name="x"))
     r = up(http_client).run(key, build_fields(description="только описание"))
-    assert r["status"] == "updated" and r["verified"] is None and r["checked_fields"] == []
+    assert r["status"] == "updated" and r["verified"] and r["checked_fields"] == ["description_html"]
+    assert up(http_client).run(key, build_fields(description="только описание"))["status"] == "unchanged"

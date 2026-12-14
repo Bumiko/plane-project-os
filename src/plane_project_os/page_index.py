@@ -1,4 +1,5 @@
 """Build a navigable table of contents without breaking CE links to root pages."""
+import re
 from html import escape
 from uuid import UUID
 
@@ -21,6 +22,10 @@ KEYWORDS = (
 
 def section(key, name):
     key = key.strip().casefold()
+    if key in ("queue", "rules", "current", "limitations"):
+        return key
+    if key.startswith("queue/"):
+        return "Очередь"
     for prefix, label in PREFIXES.items():
         if key.startswith(prefix):
             return label
@@ -35,6 +40,12 @@ def section(key, name):
     return SECTIONS[-1]
 
 
+def natural(row):
+    key = (row.get("external_id") or "").casefold()
+    label = key if key.startswith("queue/") and re.match(r"queue/\d", key) else row["name"].casefold()
+    return tuple((1, int(x)) if x.isdecimal() else (0, x) for x in re.split(r"(\d+)", label))
+
+
 def link(row):
     return '<p><a href="{}">{}</a></p>'.format(escape(row["url"], quote=True), escape(row["name"]))
 
@@ -43,7 +54,7 @@ def index(http, project_id, action="preview", expected_version="", change=None):
     pid = str(UUID(project_id))
     if action not in ("preview", "publish"):
         raise ValueError("action: preview or publish")
-    groups = {k: [] for k in ("vision", "roadmap", *SECTIONS)}
+    groups = {k: [] for k in ("vision", "roadmap", "current", "rules", "queue", "Очередь", "limitations", *SECTIONS)}
     existing = []
     for row in pages.inventory(http, pid):
         key = row.get("external_id") or ""
@@ -59,9 +70,9 @@ def index(http, project_id, action="preview", expected_version="", change=None):
     for name, rows in groups.items():
         if name == SECTIONS[0]:
             parts.append("<h2>Источники</h2>")
-        if name in SECTIONS and rows:
+        if (name in SECTIONS or name == "Очередь") and rows:
             parts.append(f"<h3>{name} ({len(rows)})</h3>")
-        parts.extend(link(row) for row in sorted(rows, key=lambda row: row["name"].casefold()))
+        parts.extend(link(row) for row in sorted(rows, key=natural))
     current = existing[0] if existing else {}
     html = "".join(parts)
     if action == "preview":

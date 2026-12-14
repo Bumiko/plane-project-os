@@ -16,13 +16,14 @@ from .http import RATE, CONCURRENCY
 DEFAULT_SOCKET = "/run/plane-project-os-pages.sock"
 ARGUMENTS = {
     "list": {"per_page", "cursor"},
-    "retrieve": {"page_id"},
+    "retrieve": {"page_id", "key", "external_id", "external_source", "format", "offset", "limit", "expected_version"},
     "update": {"page_id", "expected_version", "change", "name", "description_html"},
     "create": {"change", "external_id", "external_source", "description_html", "name", "access"},
 }
 DESCRIPTION = """Native Plane project Pages, NOT work items. Always pass project_id (UUID).
 list: optional cursor, per_page 1..100. Follow next_cursor. Returns IDs, titles, keys and text_sha256.
-retrieve: page_id (UUID) returns description_html, text, links, version (write guard)
+retrieve: page_id (UUID) OR key (optional external_source). format=text, html or both (default).
+Use offset and limit with format=text/html, expected_version on continuation. Returns description_html, text, links, version (write guard)
 and SHA-256 of UTF-8 text with LF (text_sha256) and HTML (content_sha256). Use page_index for grouped navigation.
 Import files with page_import. A busy response means no write was started; respect retry_after.
 create: name and description_html (basic HTML). Supply stable external_id and external_source
@@ -56,7 +57,7 @@ def dispatch(http, args):
     pid = str(UUID(str(args.get("project_id"))))
     data = {**args, "project_id": pid}
     if action == "retrieve":
-        data["page_id"] = str(UUID(str(args.get("page_id"))))
+        return read_page(http, data)
     if action == "list":
         size = args.get("per_page", 50)
         if type(size) is not int or not 1 <= size <= 100:
@@ -80,6 +81,47 @@ def dispatch(http, args):
     return call(http, data)
 
 
+def read_page(http, args):
+    data = dict(args)
+    fmt = data.pop("format", "both")
+    offset = data.pop("offset", 0)
+    limit = data.pop("limit", None)
+    expected = data.pop("expected_version", "")
+    if fmt not in ("text", "html", "both") or type(offset) is not int or offset < 0:
+        raise ValueError("format=text/html/both, nonnegative offset")
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 100000 or fmt == "both"):
+        raise ValueError("limit 1..100000 with text or html")
+    if offset and (limit is None or not expected):
+        raise ValueError("continuation needs limit and expected_version")
+    if sum(k in data for k in ("page_id", "key", "external_id")) != 1:
+        raise ValueError("pass page_id or key")
+    if "page_id" in data:
+        if "external_source" in data:
+            raise ValueError("external_source requires key")
+        data["page_id"] = str(UUID(str(data["page_id"])))
+    else:
+        data.update(action="lookup", key=data.pop("external_id", data.get("key")))
+        data.setdefault("external_source", "project-os-pages")
+        for val in (data["key"], data["external_source"]):
+            if not isinstance(val, str) or not val.strip() or len(val) > 255 or "\0" in val:
+                raise ValueError("invalid key or external_source")
+    out = call(http, data)
+    if out.get("status") != "ok":
+        return out
+    if expected and out["version"] != expected:
+        return dict(status="conflict", written=False, version=out["version"])
+    if fmt != "both":
+        field = "text" if fmt == "text" else "description_html"
+        out.pop("description_html" if fmt == "text" else "text", None)
+        if limit:
+            original = out[field]
+            if offset > len(original):
+                raise ValueError("offset past end")
+            out[field] = original[offset:offset+limit]
+            out.update(length=len(original), next_offset=offset+limit if offset+limit < len(original) else None)
+    return out
+
+
 def missing_response(writing):
     if not writing:
         return {"status": "incomplete"}
@@ -98,7 +140,7 @@ def call(http, data):
     with contextlib.ExitStack() as stack:
         if writing:
             try:
-                stack.enter_context(state.locked("pages-write", timeout=2))
+                stack.enter_context(state.locked("pages-write", timeout=40 if data.get("operation") else 2))
             except TimeoutError:
                 return {"status": "busy", "written": False, "retry_after": 8}
         stack.enter_context(CONCURRENCY)
@@ -122,8 +164,11 @@ def call(http, data):
         if writing:
             out.pop("description_html")
             out.pop("text", None)
-    if action == "retrieve" and out.get("status") == "ok":
-        if out["id"] != data["page_id"]:
+    if action in ("retrieve", "lookup") and out.get("status") == "ok":
+        if action == "lookup" and (out.get("external_id"), out.get("external_source")) != (
+                data["key"], data["external_source"]):
+            return {"status": "incomplete"}
+        if action == "retrieve" and out["id"] != data["page_id"]:
             return {"status": "incomplete"}
         parsed = Content(out["description_html"])
         out.setdefault("text", parsed.text)
@@ -202,4 +247,53 @@ def guide(http, section):
     if len(entries) != 1:
         return {"status": "ambiguous" if entries else "not_found"}
     data = dispatch(http, dict(action="retrieve", project_id=pid, page_id=entries[0]["id"]))
+    if section == "skill" and data.get("revision") and data.get("id"):
+        with history.database() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS skill_binding(pid TEXT PRIMARY KEY, iid TEXT)")
+            db.execute("INSERT OR REPLACE INTO skill_binding VALUES (?,?)", (pid, data["id"]))
     return {k: v for k, v in data.items() if k in ("status", "name", "text", "version", "url", "revision", "links")}
+
+
+def append(http, project_id, page_id, operation_id, description_html, change, heading=""):
+    meta = history.metadata(change)
+    if (not meta.get("reason") or not re.fullmatch(r"[\w./:-]{1,160}", operation_id)
+            or not description_html.strip() or len(description_html) > 100000
+            or len(heading) > 255 or "\0" in heading + description_html or (heading and not heading.strip())):
+        raise ValueError("supply operation_id, valid heading, HTML fragment and change.reason")
+    digest = hashlib.sha256((heading.strip() + "\0" + description_html).encode()).hexdigest()
+    return call(http, dict(action="update", project_id=str(UUID(project_id)), page_id=str(UUID(page_id)),
+                           operation=hashlib.sha256(operation_id.encode()).hexdigest(), heading=heading.strip(),
+                           description_html=description_html, digest=digest, change=meta))
+
+
+def search(http, project_id, text, cursor="", limit=20):
+    pid = str(UUID(project_id))
+    text = " ".join(text.split())
+    if not 1 <= len(text) <= 256 or not 1 <= limit <= 50 or "\0" in text:
+        raise ValueError("text 1..256, limit 1..50")
+    prefix = hashlib.sha256((pid + "\0" + text).encode()).hexdigest()[:20] + "."
+    if cursor and not cursor.startswith(prefix):
+        raise ValueError("cursor does not match query")
+    after = str(UUID(cursor[len(prefix):])) if cursor else ""
+    out = call(http, dict(action="search", project_id=pid, text=text, cursor=after, limit=limit))
+    if out.get("next_cursor"):
+        if out["next_cursor"] <= after:
+            raise IncompleteError("page cursor did not advance")
+        out["next_cursor"] = prefix + out["next_cursor"]
+    return out
+
+
+def skill_stamp():
+    """Most recent guide version observed by this installation, including other MCP processes."""
+    from . import history
+    import sqlite3
+    pid = os.environ.get("PROJECT_OS_LIBRARY_PROJECT_ID")
+    if not pid:
+        return None
+    try:
+        with history.database() as db:
+            row = db.execute("SELECT version FROM page_revisions WHERE pid=? AND iid=(SELECT iid FROM skill_binding WHERE pid=?) "
+                             "ORDER BY rev DESC LIMIT 1", (pid, pid)).fetchone()
+            return row[0] if row else None
+    except (OSError, sqlite3.Error, ValueError, RuntimeError):
+        return None
