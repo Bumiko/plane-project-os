@@ -44,6 +44,10 @@ def test_listing(mcp):
 
     tools = run(go())
     assert set(tools) == EXPECTED_TOOLS
+    for name, fields in (("page", {"key", "format", "limit", "include_links"}),
+                         ("document_migrate", {"target_state_name", "target_state_id", "approve_differences"})):
+        assert fields <= tools[name].inputSchema["properties"].keys()
+        assert all(x in tools[name].description for x in fields)
     assert set(tools["page"].inputSchema["properties"]["action"]["enum"]) == {"list", "retrieve", "create", "update"}
     assert "project_id" in tools["page"].inputSchema["required"]
     enum = tools["workitem"].inputSchema["properties"]["action"]["enum"]

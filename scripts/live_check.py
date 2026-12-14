@@ -104,7 +104,7 @@ async def check_documents(c, pid, task_id):
         raise RuntimeError("проверка документов только на своих карточках MCPTEST")
     key = "source/" + RUN
     marker = "Фраза " + RUN[:12]
-    args = dict(project_id=pid, key=key, text=marker + "\nТест & проверка", title="Пример " + RUN)
+    args = dict(project_id=pid, key=key, text="### " + marker + "\n\n1. `Alpha`\n2. Beta", title="Пример " + RUN)
     _, doc = await call(c, "document_save", args)
     if doc.get("status") == "created" and doc.get("id"):
         created[doc["id"]] = key
@@ -141,7 +141,7 @@ async def check_documents(c, pid, task_id):
     from html import escape
     _, dest = await call(c, "page", dict(project_id=pid, action="create", external_id=key,
                        name="MCPTEST import & " + RUN, change={"reason": "test migration"},
-                       description_html="<pre><code>" + escape(args["text"]) + "</code></pre>"))
+                       description_html="<h3>" + escape(marker) + "</h3><ol><li><p><code>Alpha</code></p></li><li><p>Beta</p></li></ol>"))
     check("migration target created", dest.get("status") == "created", dest.get("status"))
     if dest.get("status") == "created":
         try:
@@ -154,12 +154,31 @@ async def check_documents(c, pid, task_id):
                 return
             target = states[0]
             _, preview = await call(c, "document_migrate", dict(pair, target_state_name=target["name"]))
-            check("migration preview", preview.get("status") == "preview", preview.get("status"))
-            if preview.get("plan"):
-                _, migrated = await call(c, "document_migrate", dict(pair, action="apply",
-                         plan=preview["plan"], target_state_id=target["id"], change={"reason": "MCPTEST migration"}))
+            check("migration preview", preview.get("status") == "preview" and preview.get("text_match") == "markdown",
+                  preview.get("status"))
+            if not preview.get("plan"):
+                return
+            _, current = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=dest["id"]))
+            _, revised = await call(c, "page_edit", dict(project_id=pid, page_id=dest["id"],
+                         expected_version=current["version"], change={"reason": "MCPTEST newer Page"},
+                         description_html="<h3>" + escape(marker) + "</h3><p>New decision</p>"))
+            check("migration newer Page", revised.get("verified") is True)
+            apply = dict(pair, action="apply", target_state_id=target["id"], change={"reason": "MCPTEST review"})
+            _, stale = await call(c, "document_migrate", dict(apply, plan=preview["plan"], approve_differences=True))
+            check("migration stale approval blocked", stale.get("code") == "stale_plan" and stale.get("written") is False)
+            _, review = await call(c, "document_migrate", dict(pair, target_state_name=target["name"]))
+            check("migration review plan", review.get("status") == "needs_review" and review.get("can_approve")
+                  and review.get("differences", {}).get("text") and review.get("plan"))
+            if review.get("plan"):
+                apply["plan"] = review["plan"]
+                _, denied = await call(c, "document_migrate", apply)
+                check("migration review required", denied.get("status") == "needs_review" and denied.get("written") is False)
+                _, migrated = await call(c, "document_migrate", dict(apply, approve_differences=True))
                 check("verified old document migration", migrated.get("verified") and
+                      migrated.get("approved_differences") == ["text"] and
                       migrated.get("target_state") == target == preview.get("target_state"), migrated.get("status"))
+                _, same = await call(c, "document_migrate", dict(apply, approve_differences=True))
+                check("migration review replay", same.get("status") == "unchanged" and same.get("written") is False)
         finally:
             clean = pages.exchange({"token": PlaneHTTP.from_context().headers["X-Api-Key"], "workspace": PlaneHTTP.from_context().workspace,
                                     "args": dict(action="cleanup_test", project_id=pid, external_id=RUN,
@@ -365,7 +384,12 @@ async def main() -> None:
     pid = sandbox(http)
     mcp = apply(get_stdio_mcp())
     async with Client(mcp) as c:
-        names = {t.name for t in await c.list_tools()}
+        catalog = {t.name: t for t in await c.list_tools()}
+        names = set(catalog)
+        for tool, fields in (("page", {"key", "format", "limit", "include_links"}),
+                             ("document_migrate", {"target_state_name", "target_state_id", "approve_differences"})):
+            check("fresh schema " + tool, fields <= catalog[tool].inputSchema["properties"].keys()
+                  and all(x in catalog[tool].description for x in fields))
         check("каталог: 38 инструмент, свои на месте", len(names) == 38 and {"page", "page_import", "page_index", "page_search", "page_append", "project_brief", "project_current", "task_batch", "document_migrate", "write_check", "page_attachment", "page_edit", "page_history", "page_restore", "project_guide", "task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite", "item_history", "item_restore", "project_review"} <= names,
               str(sorted(names)))
         await check_pages(c, pid)

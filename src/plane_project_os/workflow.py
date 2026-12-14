@@ -168,9 +168,127 @@ def _cancel_target(states, current_id, linked, target_state_id, target_state_nam
     return dict(status="ready", target_state=matches[0])
 
 
+_FENCE = re.compile(r"^[ \t]*\x60{3}[^\n\x60]*\n(.*?)\n[ \t]*\x60{3}[ \t]*$", re.M | re.S)
+
+
+def _literal_blocks_match(card, html):
+    blocks = re.findall(r"<pre\b[^>]*>(.*?)</pre>", html, re.S)
+    return not blocks or [documents.Content(b).text for b in blocks] == [
+        s.strip() for s in _FENCE.findall(card)]
+
+
+def _visible_markdown(text, html):
+    """Only fold formatting backed by corresponding markup on the destination."""
+    tags = set(re.findall(r"<([a-z][a-z0-9]*)\b", html.lower()))
+    literals = []
+    if "pre" in tags:
+        # A fenced diagram may contain pipes and numbered lines. Keep its contents literal.
+        if "\0" in text or not _literal_blocks_match(text, html):
+            return text
+        literals = _FENCE.findall(text)
+        text = _FENCE.sub("\0", text)
+    if "a" in tags:
+        targets = set(documents.Content(html).links)
+
+        def label(m):
+            return m[1] if m[2] in targets else m[0]
+
+        text = re.sub(r"(?<!!)\[([^\[\]\n]+)\]\(([^\s()]+)\)", label, text)
+    lines = []
+    expected = 1
+    source = text.splitlines()
+    for i, line in enumerate(source):
+        stripped = line.lstrip()
+        if stripped.rstrip() == "---" and tags.intersection({"hr", "h1", "h2", "h3"}):
+            continue
+        if "blockquote" in tags and (stripped == ">" or stripped.startswith("> ")):
+            stripped = line = stripped[2:]
+        heading = re.match(r"(#{1,6})[ \t]+", stripped)
+        number = re.match(r"([1-9][0-9]{0,2})[.)][ \t]+", stripped)
+        if heading and ("h" + str(len(heading[1])) in tags or (len(heading[1]) > 3 and "h3" in tags)):
+            line = stripped[heading.end():]
+            expected = 1
+        elif "ol" in tags and number and (
+                int(number[1]) in (1, expected) or
+                (expected == 1 and i + 1 < len(source) and
+                 re.match(rf"^\s*{int(number[1]) + 1}[.)]\s", source[i+1]))):
+            line = stripped[number.end():]
+            expected = int(number[1]) + 1
+        elif "ul" in tags:
+            line = re.sub(r"^[-*][ \t]+", "", stripped)
+        lines.append(line)
+    text = "\n".join(lines)
+    if "code" in tags:
+        spans = {" ".join(documents.Content(c).text.split())
+                 for c in re.findall(r"<code\b[^>]*>(.*?)</code>", html, re.S)}
+
+        def inline(m):
+            return m[1] if " ".join(m[1].replace(r"\|", "|").split()) in spans else m[0]
+
+        text = re.sub(r"(?<!\x60)\x60([^\x60]+)\x60(?!\x60)", inline, text)
+    if tags.intersection({"strong", "b"}):
+        text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    if "s" in tags or "del" in tags:
+        # Editors split a strike span at each change of emphasis.
+        merged = re.sub(r"</s>((?:</?(?:strong|em|b|i)>)+)<s>", r"\1", html)
+        struck = {" ".join(documents.Content(c).text.split())
+                  for c in re.findall(r"<(?:s|del)\b[^>]*>(.*?)</(?:s|del)>", merged, re.S)}
+        text = re.sub(r"~~([^~]+)~~", lambda m: m[1] if " ".join(m[1].split()) in struck else m[0], text)
+    if "table" in tags:
+        text = _fold_tables(text, html)
+    if literals:
+        blocks = iter(literals)
+        text = re.sub("\0", lambda _: next(blocks), text)
+    return text
+
+
+def _fold_tables(text, html):
+    """Remove pipe delimiters only when the Page preserves each row and each cell."""
+    rows = []
+    for tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, re.S):
+        cells = re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", tr, re.S)
+        rows.append([" ".join(documents.Content(cell).text.split()) for cell in cells])
+    out, index = [], 0
+    for line in text.splitlines():
+        trimmed = line.strip()
+        if index >= len(rows) or not (trimmed.startswith("|") and trimmed.endswith("|")):
+            out.append(line)
+            continue
+        columns = re.split(r"(?<!\\)\|", trimmed[1:-1])
+        cells = [" ".join(cell.replace(r"\|", "|").split()) for cell in columns]
+        if all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+            continue
+        if cells != rows[index]:
+            return text
+        out.extend(cells)
+        index += 1
+    return "\n".join(out) if index == len(rows) else text
+
+
+def compare_text(card, page):
+    """Return a bounded excerpt at the first difference, never a full diff."""
+    text = page["text"].strip()
+    if card and card == text:
+        return "exact", {}
+    html = page.get("description_html") or ""
+    old, new = " ".join(card.split()), " ".join(text.split())
+    mode = "whitespace"
+    if old != new:
+        old = " ".join(_visible_markdown(card, html).split())
+        mode = "markdown"
+    if old and old == new and _literal_blocks_match(card, html):
+        return mode, {}
+    if old == new:
+        old, new = card, text
+    pos = next((i for i, (x, y) in enumerate(zip(old, new)) if x != y), min(len(old), len(new)))
+    start = max(0, pos - 28)
+    return "different", dict(offset=pos, card=old[start:pos+90], page=new[start:pos+90],
+                             card_chars=len(card), page_chars=len(text))
+
+
 def migrate(http, project_id, workitem_id, page_id, action="preview", plan="", change=None,
-            target_state_id="", target_state_name=""):
-    """Close only a matched legacy document. Keep its address, original body, history and files."""
+            target_state_id="", target_state_name="", approve_differences=False):
+    """Close only a matched or explicitly reviewed legacy document. Keep its address, original body, history and files."""
     pid, iid, dest = map(documents.uid, (project_id, workitem_id, page_id))
     if action not in ("preview", "apply"):
         raise ValueError("preview or apply")
@@ -205,23 +323,41 @@ def migrate(http, project_id, workitem_id, page_id, action="preview", plan="", c
         if not isinstance(attachments, list):
             return dict(status="incomplete", written=False)
         digests = {f.get("sha256") for f in page["attachments"] if f.get("url") in page["links"]}
-        checks = dict(text=bool(body.text) and body.text == page["text"].strip(),
-                      links=set(body.links) <= set(page["links"]),
+        text_match, difference = compare_text(body.text, page)
+        missing = sorted(set(body.links) - set(page["links"]))
+        checks = dict(text=text_match != "different", links=not missing,
                       files=all(a.get("external_source") == files.FILE_SOURCE and a.get("external_id")
                                 and a["external_id"] in digests for a in attachments))
-        stamp = checksum([pid, iid, old.get("state"), old.get("updated_at"), documents.version(old),
-                          dest, page["version"], target, checks, sorted(a["id"] for a in attachments)])
-        preview = dict(target_state=target, checks=checks, written=False, url=page["url"], task=documents.item_url(http, pid, iid))
-        if not all(checks.values()):
-            return dict(status="needs_review", **preview)
+        stamp = checksum(["migration-v2", pid, iid, old.get("state"), old.get("updated_at"), documents.version(old),
+                          dest, page["version"], page["url"], checksum(page["text"]), sorted(page["links"]),
+                          target, checks, sorted(a["id"] for a in attachments),
+                          sorted(str(d) for d in digests if d)])
+        differences = {}
+        if difference:
+            differences["text"] = difference
+        if missing:
+            differences["links"] = dict(missing=len(missing), added=len(set(page["links"]) - set(body.links)))
+        if not checks["files"]:
+            differences["files"] = "Verify every attachment and link it on the Page before migrating."
+        preview = dict(target_state=target, checks=checks, written=False, url=page["url"],
+                       task=documents.item_url(http, pid, iid), text_match=text_match,
+                       differences=differences, page_version=page["version"])
+        review = dict(status="needs_review", plan=stamp, **preview, can_approve=checks["files"],
+                      reason=("Compare card and Page. Only with explicit approval of these differences, "
+                              "apply this plan with approve_differences=true and change.reason."
+                              if checks["files"] else "Missing or unverified files cannot be overridden."))
         if action == "preview":
-            return dict(status="preview", plan=stamp, **preview)
-        meta = history.metadata(change)
+            return review if differences else dict(status="preview", plan=stamp, **preview)
         if stamp != plan:
             return dict(status="conflict", code="stale_plan", **preview,
                         reason="Preview again. The card, Page, attachments or target may have changed.")
+        if differences and (approve_differences is not True or not checks["files"]):
+            return review
+        meta = history.metadata(change)
         if not meta.get("reason"):
             return dict(status="conflict", code="missing_reason", reason="Supply change.reason.", **preview)
+        meta.update(plan=stamp, page_version=page["version"], checks=checks, text_match=text_match,
+                    approved_differences=sorted(differences), missing_links=len(missing))
         history.record(http, old)
         html = old["description_html"] + '<p><a href="' + escape(page["url"]) + '">Перенесено в Pages</a></p>'
         http.ok(http.request("PATCH", path, json=dict(state=target["id"], description_html=html),
@@ -234,4 +370,5 @@ def migrate(http, project_id, workitem_id, page_id, action="preview", plan="", c
         ok = (fresh["state"] == target["id"] and after.text.startswith(body.text)
               and set(body.links + [page["url"]]) <= set(after.links))
         return dict(status="updated", written=True, verified=ok, url=page["url"], target_state=target,
+                    approved_differences=sorted(differences), text_match=text_match,
                     **history.after(http, fresh, "migrate", {**meta, "page_id": dest, "target_state": target}))

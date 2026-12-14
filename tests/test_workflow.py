@@ -270,3 +270,73 @@ def test_slices_omit_all_links_by_default(monkeypatch, fmt):
 ])
 def test_owner_queue_excerpt(html, expected):
     assert helpers["brief_excerpt"](html, "queue") == expected
+
+@pytest.mark.parametrize(("old", "new", "html", "mode"), [
+    ("### Notes\n\n1. `Alpha`\n2. Beta", "Notes\nAlpha\n\nBeta", "<h3>Notes</h3><ol><li><code>Alpha</code></li><li>Beta</li></ol>", "markdown"),
+    ("# A\n- **one**", "A one", "<h1>A</h1><ul><li><strong>one</strong></li></ul>", "markdown"),
+    ("A  B\n C", "A B C", "<p>A B C</p>", "whitespace"),
+    ("A -1.0", "A 1.0", "<p>A 1.0</p>", "different"),
+    ("1. one\n3. two", "one two", "<ol><li>one</li><li>two</li></ol>", "different"),
+    ("2026. Budget", "Budget", "<ol><li>Budget</li></ol>", "different"),
+    ("a `tag`", "a tag", "<pre>a tag</pre>", "different"),
+    ("x  y", "x y", "<pre>x y</pre>", "different"),
+    ("A [docs](old)", "A docs", "<p>A docs</p>", "different"),
+    ("ABC", "abc", "<p>abc</p>", "different"),
+    ("AB C", "A BC", "<p>A BC</p>", "different"),
+    ("", "", "<p></p>", "different"),
+])
+def test_migration_text(old, new, html, mode):
+    result, diff = workflow.compare_text(old, dict(text=new, description_html=html))
+    assert result == mode and bool(diff) == (mode == "different")
+
+
+def test_migration_review_approval(plane, http_client, monkeypatch):
+    project = plane.add_project("TEST")
+    original = '<p>Old <a href="https://example.org/old">source</a></p>'
+    row = plane.add_item(project, "Legacy", external_source=documents.DOC, external_id="vision",
+                         description_html=original)
+    dest = dict(status="ok", url="https://example.org/new", external_source="project-os-pages",
+                external_id="vision", text="New " * 200, version="v", links=[], attachments=[], access=0)
+    monkeypatch.setattr(pages, "dispatch", lambda *_: dest)
+    orig = http_client.get
+    attachments = []
+    monkeypatch.setattr(http_client, "get", lambda p, **kw: Response(200, attachments) if p.endswith("/attachments/")
+                        else orig(p, **kw))
+    pair = [http_client, project, row["id"], iid]
+    preview = workflow.migrate(*pair)
+    assert preview["status"] == "needs_review" and preview["can_approve"]
+    assert preview["differences"]["links"]["missing"] == 1
+    assert len(preview["differences"]["text"]["page"]) <= 118
+    plan = preview["plan"]
+    assert not workflow.migrate(*pair, "apply", plan, change)["written"]
+    assert workflow.migrate(*pair, "apply", plan, {}, approve_differences=True)["code"] == "missing_reason"
+    dest["text"] = "Revised"
+    assert workflow.migrate(*pair, "apply", plan, change, approve_differences=True)["code"] == "stale_plan"
+    attachments.append(dict(id=iid, external_source="unknown"))
+    blocked = workflow.migrate(*pair)
+    assert not blocked["can_approve"]
+    assert not workflow.migrate(*pair, "apply", blocked["plan"], change, approve_differences=True)["written"]
+    attachments.clear()
+    assert all(method == "GET" for method, _ in plane.calls)
+    plan = workflow.migrate(*pair)["plan"]
+    result = workflow.migrate(*pair, "apply", plan, change, approve_differences=True)
+    assert result["verified"] and result["approved_differences"] == ["links", "text"]
+    assert row["description_html"].startswith(original) and dest["text"] == "Revised"
+    assert workflow.migrate(*pair, "apply", plan, change, approve_differences=True)["status"] == "unchanged"
+    assert sum(method == "PATCH" for method, _ in plane.calls) == 1
+
+def test_table_cells_and_link_targets():
+    card = "## Costs\n\n---\n| A | B |\n|---|---|\n| first word | last |\n[ok](https://example.org/a)"
+    page = dict(text="Costs A B first word last ok", description_html=(
+        "<h2>Costs</h2><table><tr><th>A</th><th>B</th></tr>"
+        "<tr><td>first word</td><td>last</td></tr></table><a href='https://example.org/a'>ok</a>"))
+    assert workflow.compare_text(card, page)[0] == "markdown"
+    for altered in (card.replace("first word |", "first | word"), card.replace("org/a", "org/b")):
+        assert workflow.compare_text(altered, page)[0] == "different"
+
+
+def test_fenced_literal():
+    page = dict(text="Demo one  two", description_html="<h1>Demo</h1><pre><code>one  two</code></pre>")
+    card = "# Demo\n```txt\none  two\n```"
+    assert workflow.compare_text(card, page)[0] == "markdown"
+    assert workflow.compare_text(card.replace("  ", " "), page)[0] == "different"

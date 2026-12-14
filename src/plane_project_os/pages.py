@@ -24,6 +24,7 @@ ARGUMENTS = {
 DESCRIPTION = """Native Plane project Pages, NOT work items. Always pass project_id (UUID).
 list: optional cursor, per_page 1..100. Follow next_cursor. Returns IDs, titles, keys and text_sha256.
 retrieve: page_id (UUID) OR key (optional external_source). format=text, html or both (default).
+If your client lacks key, format, limit or include_links, refresh its tool catalog.
 With limit, only link_count is sent unless include_links=true. Full reads include links by default.
 Use offset and limit with format=text/html, expected_version on continuation. Returns description_html, text, links, version (write guard)
 and SHA-256 of UTF-8 text with LF (text_sha256) and HTML (content_sha256). Use page_index for grouped navigation.

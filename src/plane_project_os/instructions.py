@@ -41,7 +41,11 @@ INSTRUCTIONS = """Plane Project OS (Plane Community Edition 1.5.1, self-hosted).
     Never hide partial coverage. Read runs to answer questions about previous passes.
 12. Use project_brief, page_search and page retrieve by key. queue and queue/... hold proposals.
     Only committed work goes in tasks. Preview write_check before sharing. Verify project audience.
-    Refresh project_guide if skill_version differs from the version read. Never blindly repeat a write."""
+    Refresh project_guide if skill_version differs from the version read. Never blindly repeat a write.
+13. If your tool list is stale, refresh the MCP connection. page retrieve accepts key, format, limit,
+    include_links. document_migrate accepts target_state_name or target_state_id on preview and apply.
+    On needs_review inspect differences. Only after explicit approval of that pair, use the returned
+    plan, approve_differences=true and change.reason. Never override missing files."""
 
 NOTE_FOR = {
     "workitem": "Plane Project OS: create is closed for agents — use task_upsert. Old tool names (create_work_item, "
