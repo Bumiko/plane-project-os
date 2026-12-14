@@ -5,7 +5,13 @@ from uuid import UUID
 from . import pages
 
 INDEX_KEY = "project-index"
-SECTIONS = ("Встречи", "Расшифровки", "Исследования", "Документы")
+PREFIXES = {
+    "source/session-": "Сессии",
+    "source/report-": "Отчёты",
+    "source/repo-": "Документы репо",
+    "source/meeting-": "Встречи",
+}
+SECTIONS = (*PREFIXES.values(), "Расшифровки", "Исследования", "Документы")
 KEYWORDS = (
     ("meeting", "minutes", "встреч", "протокол", "совещани"),
     ("transcript", "расшифров", "стенограмм"),
@@ -14,12 +20,16 @@ KEYWORDS = (
 
 
 def section(key, name):
+    key = key.strip().casefold()
+    for prefix, label in PREFIXES.items():
+        if key.startswith(prefix):
+            return label
     if key in ("vision", "roadmap"):
         return key
     if name.strip().casefold() in ("видение", "vision", "roadmap"):
         return "roadmap" if name.strip().casefold() == "roadmap" else "vision"
     text = (key + " " + name).casefold()
-    for label, words in zip(SECTIONS, KEYWORDS):
+    for label, words in zip(("Встречи", "Расшифровки", "Исследования"), KEYWORDS):
         if any(word in text for word in words):
             return label
     return SECTIONS[-1]

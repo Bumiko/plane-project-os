@@ -15,7 +15,7 @@ The source and roadmap are regular Plane Pages. Page edits use the last-read ver
 
 ## File import and navigation
 
-Use `plane-import <project-uuid> ./notes.txt --send` with the client and server at version 0.2.0. The client sends the file bytes directly to `page_import`. A connected agent can also supply a source page UUID and attachment UUID from the same project. See [the file and navigation examples](docs/demo.md). The server needs the importer extra for PDF extraction.
+Use `plane-import <project-uuid> ./notes.txt --send` with the client and server at version 0.2.1. The client sends the file bytes directly to `page_import`. A connected agent can also supply a source page UUID and attachment UUID from the same project. See [the file and navigation examples](docs/demo.md). The server needs the importer extra for PDF extraction.
 
 `page_index` previews or publishes a table of contents. It puts the vision and roadmap first and groups source links below them. Existing project Pages keep their URLs. Plane CE 1.5.1 restricts its page detail query to root pages, so this release leaves the native parent field untouched. The navigation Page uses Russian headings in this release.
 

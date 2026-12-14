@@ -177,14 +177,18 @@ async def check_pages(c, pid):
         check("повтор без дубля", repeat.get("status") == "unchanged" and repeat.get("id") == doc["id"], str(repeat))
         args2 = dict(project_id=pid, page_id=doc["id"])
         meta = dict(reason="MCPTEST: изменение по основанию", group_id=RUN, locator="test §1")
-        edit = dict(**args2, expected_version=read["version"], change=meta, description_html="<p>Версия 2</p>")
+        prefix = "Версия 2 " + "данные " * 2600
+        body = prefix + "x" * (34 * 1024 - len(("<p>" + prefix + "</p>").encode()))
+        edit = dict(**args2, expected_version=read["version"], change=meta, description_html=f"<p>{body}</p>")
         _, changed = await call(c, "page_edit", edit)
         check("редактирование без смены UUID", changed.get("verified") and changed["id"] == doc["id"]
               and changed.get("revision") == 2, str(changed)[:230])
         _, conflict = await call(c, "page", dict(edit, action="update"))
         check("устаревшая версия отклонена", conflict.get("status") == "conflict", str(conflict)[:160])
         _, latest = await call(c, "page", dict(action="retrieve", **args2))
-        check("новый текст и редактор", latest.get("text") == "Версия 2" and latest.get("editor_binary"))
+        check("новый текст и редактор", latest.get("text") == body and latest.get("editor_binary"))
+        check("34 KiB HTML edit and text digest", len(edit["description_html"].encode()) == 34 * 1024
+              and latest.get("text_sha256") == hashlib.sha256(body.encode()).hexdigest())
         upload = dict(**args2, action="upload", filename="протокол.txt", text="Файл " + RUN,
                       change=meta, expected_version=latest["version"])
         _, sent = await call(c, "page_attachment", upload)
@@ -246,6 +250,14 @@ async def check_import(c, pid):
         if not err and imported.get("verified"):
             _, repeat = await call(c, "page_import", args)
             check("повтор импорта", repeat.get("status") == "unchanged" and repeat["id"] == imported["id"])
+            _, read = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=imported["id"]))
+            _, listed = await call(c, "page", dict(action="list", project_id=pid, per_page=50))
+            row = next((r for r in listed.get("results", []) if r["id"] == imported["id"]), {})
+            normalized = data.replace(b"\r\n", b"\n")
+            check("list, retrieve and original text share the same digest",
+                  row.get("text_sha256") == read.get("text_sha256") == imported.get("text_sha256")
+                  == hashlib.sha256(normalized).hexdigest() and read.get("text") == normalized.decode()
+                  and "text" not in row and "description_html" not in row)
             _, tree = await call(c, "page_index", dict(project_id=pid))
             check("навигация связывает источник", imported["url"] in tree.get("description_html", ""))
     finally:

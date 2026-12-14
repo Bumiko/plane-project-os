@@ -110,3 +110,71 @@ def test_import_reports_partial_write_when_attachment_busy(monkeypatch):
     result = page_import.import_page(HTTP, PID, CHANGE, "file.txt", ENCODED)
     assert result["written"] and result["page_created"] and not result["verified"]
     assert result["source"]["id"] == IID and result["retry_after"] == 8
+
+
+@pytest.mark.parametrize("key,title,group", [
+    ("source/session-one", "Roadmap", "Сессии"),
+    ("source/report-capacity", "Отчёт о встречах", "Отчёты"),
+    ("source/repo-zoom", "ZOOM_FORM.md — встреча", "Документы репо"),
+    ("source/meeting-x", "Исследование", "Встречи"),
+    ("SOURCE/REPORT-2", "Протокол встречи", "Отчёты"),
+    ("source/new", "Протокол встречи", "Встречи"),
+    ("vision", "Встреча", "vision"),
+])
+def test_index_key_precedence(key, title, group):
+    assert page_index.section(key, title) == group
+
+
+def test_index_publish_mixed_sources(monkeypatch):
+    rows = [dict(access=0, external_id=f"source/{prefix}-{i}", name=f"Meeting {i}",
+                 url=f"https://example.org/{i}/")
+            for i, prefix in enumerate(["session", "report", "meeting", "repo"] * 27 + ["report", "repo"])]
+    monkeypatch.setattr(pages, "inventory", lambda *_: rows)
+    monkeypatch.setattr(pages, "dispatch", lambda http, args: args)
+    result = page_index.index(HTTP, PID, "publish", change=CHANGE)
+    assert [result["counts"][key] for key in page_index.PREFIXES.values()] == [27, 28, 28, 27]
+    assert result["description_html"].count("<a ") == 110
+
+
+@pytest.mark.parametrize("html,text", [
+    ("<p>Тест &amp; A</p><p>B<br>C</p>", "Тест & A\nB\nC"),
+    ('<pre><code>  A\r\nB  \n</code></pre><p><a href="/asset/">file</a></p>', "  A\nB  \n"),
+    ('<pre>A</pre><p><a href="/normal">link</a></p>', "A\nlink"),
+    ("<pre>one</pre><pre>two</pre>", "one\ntwo"),
+    ("", ""),
+])
+def test_list_digest_and_retrieved_text(html, text):
+    from scripts.pages.page_text import page_text_fields
+    summary = page_text_fields(html, ["/asset"])
+    assert summary == {"text_sha256": hashlib.sha256(text.encode()).hexdigest()}
+    assert page_text_fields(html, ["/asset"], True) == dict(summary, text=text)
+
+
+@pytest.mark.parametrize("exit_code,code", [(137, "process_exit"), (None, "timeout")])
+def test_safe_converter_error(monkeypatch, exit_code, code):
+    from scripts.pages import bridge
+    def fail(*args):
+        if exit_code:
+            raise bridge.subprocess.CalledProcessError(exit_code, "secret", stderr=b"secret")
+        raise bridge.subprocess.TimeoutExpired("secret", 35)
+    monkeypatch.setattr(bridge, "run", fail)
+    result, error = bridge.convert([], {"description_html": "я" * 17408})
+    assert result is None and error["code"] == code and error["written"] is False
+    assert error["html_bytes"] == 34816 and "secret" not in str(error)
+
+
+def test_converter_reason_allowlist(monkeypatch):
+    from scripts.pages import bridge
+    for stage, code in [("render", "title_mismatch"), ("secret", "secret")]:
+        monkeypatch.setattr(bridge, "run", lambda *_: {"error": {"stage": stage, "code": code}})
+        _, error = bridge.convert([], {"description_html": "secret"})
+        assert "secret" not in str(error) and error["reason"]
+        assert error["code"] == (code if code != "secret" else "invalid_output")
+
+
+def test_existing_document_failure_is_actionable(monkeypatch):
+    from scripts.pages import bridge
+    monkeypatch.setattr(bridge, "run", lambda *_: {"error": {"stage": "base_decode", "code": "conversion_failed"}})
+    _, error = bridge.convert([], {"description_html": "<p>new</p>"})
+    assert error["stage"] == "base_decode" and "existing page" in error["reason"]
+    assert not error["written"]

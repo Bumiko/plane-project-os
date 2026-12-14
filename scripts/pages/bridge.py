@@ -17,6 +17,56 @@ def run(cmd, obj):
     return json.loads(result.stdout)
 
 
+def failed(stage, exc, data):
+    size = len((data.get("description_html") or "").encode("utf-8"))
+    failure = {"status": "preparation_failed", "written": False, "stage": stage,
+               "kind": type(exc).__name__, "html_bytes": size}
+    if isinstance(exc, subprocess.TimeoutExpired):
+        failure.update(code="timeout", reason=f"{stage} exceeded the {exc.timeout}s timeout")
+    elif isinstance(exc, subprocess.CalledProcessError):
+        hint = {125: "container startup failed", 126: "entrypoint is not executable",
+                127: "entrypoint not found", 137: "process killed, check the container memory limit"}.get(
+                    exc.returncode, "subprocess failed")
+        failure.update(code="process_exit", exit_code=exc.returncode,
+                       reason=f"{stage}: {hint} (exit {exc.returncode})")
+    elif isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        failure.update(code="invalid_output", reason=f"{stage} returned invalid or truncated JSON")
+    else:
+        failure.update(code="unavailable", reason=f"{stage} failed before writing ({type(exc).__name__})")
+    return failure
+
+
+def convert(cmd, data):
+    try:
+        result = run(cmd, data)
+    except Exception as exc:
+        return None, failed("editor", exc, data)
+    if not isinstance(result, dict) or not {"binary", "html", "json"} <= result.keys():
+        error = result.get("error", {}) if isinstance(result, dict) else {}
+        stage = error.get("stage")
+        if stage not in ("html_encode", "base_decode", "merge", "verify", "render"):
+            stage = "editor"
+        code = error.get("code")
+        conversion = {
+            "html_encode": "Could not convert the supplied HTML to an editor document",
+            "base_decode": "Could not decode the existing page's Yjs document before applying the edit",
+            "merge": "Could not merge the edit into the existing Yjs document",
+            "verify": "Could not read the title from the converted Yjs document",
+            "render": "Could not render the merged document as HTML and JSON",
+        }
+        reasons = {"title_mismatch": "Editor changed the page title during conversion",
+                   "empty_html": "Editor returned empty HTML",
+                   "range_error": "Editor exceeded a size or nesting limit",
+                   "type_error": "Editor rejected the document structure",
+                   "conversion_failed": conversion.get(stage, "Editor could not convert the document")}
+        if code not in reasons:
+            code = "invalid_output"
+        return None, {"status": "preparation_failed", "written": False, "stage": stage,
+                      "code": code, "reason": reasons.get(code, "Editor returned an incomplete document"),
+                      "html_bytes": len(data["description_html"].encode("utf-8"))}
+    return result, None
+
+
 def prepare(payload):
     args = payload["args"]
     slug = os.environ["PROJECT_OS_WORKSPACE_SLUG"]
@@ -41,7 +91,8 @@ def prepare(payload):
     if not container or container.startswith("-"):
         raise ValueError("invalid API container name")
     db = ["/usr/bin/docker", "exec", "-i", "-u", "nobody", "-w", "/code", container,
-          "python", "-B", "-c", (HERE / "backend.py").read_text(encoding="utf-8")]
+          "python", "-B", "-c", (HERE / "page_text.py").read_text(encoding="utf-8") + "\n" +
+          (HERE / "backend.py").read_text(encoding="utf-8")]
     action = args["action"]
     if action in {"update", "attach", "create"}:
         data = {"name": args.get("name"), "description_html": args.get("description_html")}
@@ -53,12 +104,14 @@ def prepare(payload):
             if action == "attach":
                 request["asset_id"] = preliminary["asset_id"]
         # Container gets only title/body. Never pass it the API token or project data.
-        request["editor"] = run([
+        request["editor"], error = convert([
             "/usr/bin/docker", "run", "--rm", "-i", "--pull=never", "--network=none", "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=nobody", "--memory=420m",
             "--pids-limit=64", "--cpus=1.5", "-w", "/app/apps/live", "--entrypoint=node",
             "makeplane/plane-live:v1.5.1", "--input-type=module", "-e", (HERE / "editor.mjs").read_text()
         ], data)
+        if error:
+            return None, error
     return db, request
 
 
@@ -67,10 +120,7 @@ def handle(payload):
     try:
         db, request = prepare(payload)
     except Exception as exc:
-        print("page preparation:", type(exc).__name__, file=sys.stderr)
-        return {"project_id": pid, "status": "preparation_failed", "written": False,
-                "reason": "Page validation or editor conversion failed before saving",
-                "kind": type(exc).__name__}
+        return {"project_id": pid, **failed("prepare_page", exc, payload["args"])}
     if db is None:
         return {**request, "project_id": pid}
     return run(db, request)

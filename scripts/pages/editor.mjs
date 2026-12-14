@@ -15,31 +15,45 @@ function copyNode(node) {
   copy.insert(0, node.toArray().map(copyNode));
   return copy;
 }
-let binary = encode(description_html, name);
-// Keep the CRDT lineage. An older browser must not merge the whole old text back as a second document.
-if (base) {
-  const doc = new Y.Doc(), fresh = new Y.Doc();
-  Y.applyUpdate(doc, Buffer.from(base, "base64"));
-  Y.applyUpdate(fresh, binary);
-  doc.transact(() => {
-    for (const field of append ? ["default"] : ["default", "title"]) {
-      const dst = doc.getXmlFragment(field);
-      const src = fresh.getXmlFragment(field);
-      if (!append) dst.delete(0, dst.length);
-      dst.insert(dst.length, src.toArray().map(copyNode));
-    }
-  });
-  binary = Y.encodeStateAsUpdate(doc);
+let stage = "html_encode";
+try {
+  let binary = encode(description_html, name);
+  // Keep the CRDT lineage. An older browser must not merge the whole old text back as a second document.
+  if (base) {
+    stage = "base_decode";
+    const doc = new Y.Doc(), fresh = new Y.Doc();
+    Y.applyUpdate(doc, Buffer.from(base, "base64"));
+    Y.applyUpdate(fresh, binary);
+    stage = "merge";
+    doc.transact(() => {
+      for (const field of append ? ["default"] : ["default", "title"]) {
+        const dst = doc.getXmlFragment(field);
+        const src = fresh.getXmlFragment(field);
+        if (!append) dst.delete(0, dst.length);
+        dst.insert(dst.length, src.toArray().map(copyNode));
+      }
+    });
+    binary = Y.encodeStateAsUpdate(doc);
+  }
+  // Compare the plain Yjs title. The editor returns HTML entities in titleHTML.
+  stage = "verify";
+  const stored = new Y.Doc();
+  Y.applyUpdate(stored, binary);
+  const title = stored.getXmlFragment("title").toArray()
+    .flatMap(heading => heading.toArray())
+    .flatMap(text => text.toDelta())
+    .map(part => part.insert)
+    .join("");
+  stage = "render";
+  const {contentJSON, contentHTML} = decode(binary, false);
+  if (!contentHTML) throw new Error("empty_html");
+  if (title !== name) throw new Error("title_mismatch");
+  process.stdout.write(JSON.stringify({html: contentHTML, json: contentJSON,
+                                       binary: Buffer.from(binary).toString("base64")}), () => process.exit(0));
+} catch (err) {
+  // Return known codes only. Editor messages and stack traces can contain private content.
+  const code = ["title_mismatch", "empty_html"].includes(err.message) ? err.message
+    : err instanceof RangeError ? "range_error"
+    : err instanceof TypeError ? "type_error" : "conversion_failed";
+  process.stdout.write(JSON.stringify({error: {stage, code}}), () => process.exit(0));
 }
-// Compare the plain Yjs title. The editor returns HTML entities in titleHTML.
-const stored = new Y.Doc();
-Y.applyUpdate(stored, binary);
-const title = stored.getXmlFragment("title").toArray()
-  .flatMap(heading => heading.toArray())
-  .flatMap(text => text.toDelta())
-  .map(part => part.insert)
-  .join("");
-const {contentJSON, contentHTML} = decode(binary, false);
-if (!contentHTML || title !== name) throw new Error("editor roundtrip failed");
-process.stdout.write(JSON.stringify({html: contentHTML, json: contentJSON,
-                                     binary: Buffer.from(binary).toString("base64")}), () => process.exit(0));

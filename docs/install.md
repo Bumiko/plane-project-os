@@ -26,7 +26,7 @@ The adapter runs one short-lived process per local socket connection. The proces
 ```sh
 sudo docker pull makeplane/plane-live:v1.5.1
 sudo install -d -m 0700 /usr/local/lib/plane-project-os-pages
-sudo install -m 0600 scripts/pages/bridge.py scripts/pages/backend.py scripts/pages/editor.mjs \
+sudo install -m 0600 scripts/pages/bridge.py scripts/pages/backend.py scripts/pages/page_text.py scripts/pages/editor.mjs \
   /usr/local/lib/plane-project-os-pages/
 sudo install -m 0600 deploy/bridge.env.example /etc/plane-project-os/bridge.env
 sudo install -m 0644 scripts/pages/plane-pages.socket /etc/systemd/system/plane-project-os-pages.socket

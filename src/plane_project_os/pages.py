@@ -21,9 +21,9 @@ ARGUMENTS = {
     "create": {"change", "external_id", "external_source", "description_html", "name", "access"},
 }
 DESCRIPTION = """Native Plane project Pages, NOT work items. Always pass project_id (UUID).
-list: optional cursor, per_page 1..100. Follow next_cursor. Returns IDs, titles and keys.
+list: optional cursor, per_page 1..100. Follow next_cursor. Returns IDs, titles, keys and text_sha256.
 retrieve: page_id (UUID) returns description_html, text, links, version (write guard)
-and content_sha256 (UTF-8 description_html). Use page_index for grouped navigation.
+and SHA-256 of UTF-8 text with LF (text_sha256) and HTML (content_sha256). Use page_index for grouped navigation.
 Import files with page_import. A busy response means no write was started; respect retry_after.
 create: name and description_html (basic HTML). Supply stable external_id and external_source
 for retry safety. Default key is the normalized name, source is project-os-pages.
@@ -121,11 +121,14 @@ def call(http, data):
         page_history.record(http, pid, out, data)
         if writing:
             out.pop("description_html")
+            out.pop("text", None)
     if action == "retrieve" and out.get("status") == "ok":
         if out["id"] != data["page_id"]:
             return {"status": "incomplete"}
         parsed = Content(out["description_html"])
-        out.update(text=parsed.text, links=parsed.links)
+        out.setdefault("text", parsed.text)
+        out["links"] = parsed.links
+        out["text_sha256"] = hashlib.sha256(out["text"].encode("utf-8")).hexdigest()
     return out
 
 

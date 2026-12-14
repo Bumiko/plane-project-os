@@ -82,8 +82,10 @@ def download(f):
 
 
 def snapshot(p, pid):
+    files = [file_info(f) for f in assets(p, pid)]
     return dict(**details(p), description_html=p.description_html, version=version(p),
-                attachments=[file_info(f) for f in assets(p, pid)], editor_binary=bool(p.description_binary))
+                attachments=files, editor_binary=bool(p.description_binary),
+                **page_text_fields(p.description_html, [f["url"] for f in files], include_text=True))
 
 
 def retain(p, user):
@@ -156,7 +158,7 @@ def render_or_save(payload, p, user, pid):
     update = PageBinaryUpdateSerializer(p, data=dict(description_html=fmt["html"],
                                       description_json=fmt["json"], description_binary=fmt["binary"]))
     if not update.is_valid():
-        return {"status": "invalid_content", "written": False}
+        return validation_failure(update, "invalid_content")
     new_html = update.validated_data["description_html"]
     links = Links(new_html).urls
     if asset and href.rstrip("/") not in links:
@@ -193,6 +195,17 @@ def render_or_save(payload, p, user, pid):
     return result
 
 
+def validation_failure(serializer, status):
+    # Never return rejected field values or free-form serializer messages.
+    fields = {}
+    for key, errors in serializer.errors.items():
+        if key in ("description_html", "description_binary", "description_json", "name", "access"):
+            code = getattr(errors[0], "code", "") if isinstance(errors, list) and errors else ""
+            fields[key] = code if code in {"max_length", "blank", "required", "null", "unique"} else "invalid"
+    return {"status": status, "written": False, "stage": "plane_validation", "fields": fields,
+            "reason": "Plane validation rejected " + (", ".join(fields) or "the page")}
+
+
 def serve(payload):
     args = payload["args"]
     pid = str(UUID(args["project_id"]))
@@ -226,15 +239,23 @@ def serve(payload):
         size = min(100, max(1, int(args.get("per_page", 50))))
         if args.get("cursor"):
             visible = visible.filter(id__gt=UUID(args["cursor"]))
-        rows = list(visible.order_by("id").defer("description_binary", "description_html",
-                                                 "description_json", "description_stripped")[:size+1])
+        query = visible.order_by("id").defer("description_binary", "description_json")
+        if action == "list":
+            query = query.defer("description_stripped")
+        rows = list(query[:size+1])
         more = len(rows) > size
         if action == "inventory":
-            rows = list(visible.order_by("id").defer("description_binary", "description_json")[:size+1])
             entries = [dict(**details(x), version=version(x), links=sorted(Links(x.description_html).urls),
                             empty=not (x.description_stripped or "").strip()) for x in rows[:size]]
         else:
-            entries = [details(x) for x in rows[:size]]
+            urls = {}
+            linked = [x.id for x in rows[:size] if "<pre" in (x.description_html or "").lower()]
+            if linked:
+                for f in FileAsset.objects.filter(workspace_id=WORKSPACE, project_id=pid, page_id__in=linked,
+                                                  entity_type=FILE, is_uploaded=True, is_deleted=False):
+                    urls.setdefault(f.page_id, []).append(BASE + f.asset_url)
+            entries = [dict(**details(x), **page_text_fields(x.description_html, urls.get(x.id, ())))
+                       for x in rows[:size]]
         return dict(status="ok", results=entries,
                     next_page_results=more, next_cursor=str(rows[size-1].id) if more else None)
     if action in ("retrieve", "attach", "read_file", "update"):
@@ -282,7 +303,8 @@ def serve(payload):
         fmt = payload["editor"]
         valid, _, sanitized = validate_html_content(fmt["html"])
         if not valid:
-            return {"status": "invalid_html"}
+            return {"status": "invalid_html", "written": False, "stage": "plane_validation",
+                    "reason": "Plane rejected the HTML after conversion. Check tags, links and attributes."}
         html = sanitized if sanitized is not None else fmt["html"]
         binary = base64.b64decode(fmt["binary"], validate=True)
         key = dict(external_source=args["external_source"], external_id=args["external_id"])
@@ -301,7 +323,7 @@ def serve(payload):
             "project_id": project.id, "owned_by_id": user.id, "description_html": html,
             "description_json": fmt["json"], "description_binary": binary})
         if not serializer.is_valid():
-            return {"status": "invalid", "written": False}
+            return validation_failure(serializer, "invalid")
         p = serializer.save(**key)
         fresh = visible.get(pk=p.pk, **key)
         if (fresh.name != args["name"] or fresh.description_html != html or fresh.access != access

@@ -32,3 +32,11 @@ A server with a shared state directory serializes page mutations. If a write ret
 ## Publish a table of contents
 
 Call `page_index(project_id=..., action="preview")`. Inspect the proposed links. The tool includes project-visible pages and classifies them by key and title. Use `action="publish"` and `change.reason` to create one navigation Page. Supply its current `expected_version` from preview on subsequent publishes. This regenerates the entire index. Keep hand-written material on separate Pages. Refresh after adding sources, and favorite the index in Plane for quick access.
+
+Keys starting with `source/session-`, `source/report-`, `source/repo-`, and `source/meeting-` take precedence over the title. Titles remain a fallback for older keys.
+
+## Verify many pages
+
+Call `page(action="list", project_id=..., per_page=50)` and follow `next_cursor` as `cursor` until empty. Each row has `text_sha256`. Compare it to SHA-256 of the retrieved `text` encoded in UTF-8 with LF line endings. Imported single-preformatted-block sources preserve spaces and edge newlines and exclude appended attachment captions. For formatted pages the digest covers the rendered text, which can differ from the original Markdown.
+
+For a converter refusal, inspect `stage`, `code`, `reason` and `html_bytes`. A failure at `base_decode` concerns the stored editor state. A failure at `html_encode` concerns conversion of the supplied HTML. If the outcome is unknown, read the page before any retry.

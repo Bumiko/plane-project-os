@@ -416,6 +416,7 @@ def register_own_tools(mcp: FastMCP) -> None:
     def page_index(project_id: str, action: str = "preview", expected_version: str = "",
                    change: dict[str, str] | None = None) -> dict:
         """Preview grouped links to vision, roadmap and sources. Excludes private Pages.
+        source/session-, source/report-, source/repo- and source/meeting- take priority over titles.
         Publish creates or refreshes a dedicated navigation Page. Requires authorization, change.reason
         and the current index version from preview when updating. Leaves source pages in place."""
         return _document_call(navigation.index, project_id, action, expected_version, change)
