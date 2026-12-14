@@ -200,3 +200,73 @@ def test_page_search_empty_segment_keeps_cursor():
                             description_html="<p>unrelated</p>") for i in range(201)]
     data = helpers["scan_text"](rows, {"limit": 5, "text": "absent"}, lambda x: {}, lambda x: "v", {})
     assert not data["results"] and data["next_cursor"] == rows[199].id
+
+
+def test_cancelled_state_selection(plane, http_client, monkeypatch):
+    project = plane.add_project("TEST")
+    row = plane.add_item(project, "Legacy", external_source=documents.DOC, external_id="roadmap",
+                         description_html="<p>Original</p>")
+    dest = dict(status="ok", url="https://example.org/", external_source="project-os-pages",
+                external_id="roadmap", text="Original", version="v", links=[], attachments=[], access=0)
+    monkeypatch.setattr(pages, "dispatch", lambda *_: dest)
+    orig = http_client.get
+    monkeypatch.setattr(http_client, "get", lambda p, **kw: Response(200, []) if p.endswith("/attachments/")
+                        else orig(p, **kw))
+    pair = [http_client, project, row["id"], iid]
+    states = plane.states[project]
+    states[-1]["name"] = "Отменено"
+    custom = dict(group="cancelled", id=str(uuid4()), name="Перенесено в документы")
+    states.append(custom)
+    conflict = workflow.migrate(*pair)
+    assert conflict["code"] == "ambiguous_target" and len(conflict["available_states"]) == 2
+    for kw in ({"target_state_id": states[0]["id"]}, {"target_state_name": "Перенесено"},
+               {"target_state_id": custom["id"], "target_state_name": custom["name"]}):
+        assert workflow.migrate(*pair, **kw)["status"] == "conflict"
+    plan = workflow.migrate(*pair, target_state_name=" перенесено В ДОКУМЕНТЫ ")["plan"]
+    states.reverse()
+    wrong = workflow.migrate(*pair, "apply", plan, change, target_state_name="Отменено")
+    assert wrong["code"] == "stale_plan" and not wrong["written"]
+    assert all(method == "GET" for method, _ in plane.calls)
+    done = workflow.migrate(*pair, "apply", plan, change, target_state_id=custom["id"])
+    assert done["verified"] and row["state"] == custom["id"]
+    assert workflow.migrate(*pair)["status"] == "unchanged"
+    assert sum(method == "PATCH" for method, _ in plane.calls) == 1
+
+
+def test_state_diagnostics():
+    states = [dict(group="started", id="open", name="Open")]
+    choose = workflow._cancel_target
+    assert choose(states, "open", False, "", "")["code"] == "no_cancelled_state"
+    states += [dict(group="cancelled", id=i, name="Moved") for i in ("x", "y")]
+    assert choose(states, "open", False, "", "Moved")["code"] == "ambiguous_target"
+    assert choose(states, "x", False, "", "")["code"] == "source_state_not_open"
+    assert choose(states, "open", False, "y", "")["target_state"]["id"] == "y"
+
+
+@pytest.mark.parametrize("fmt", ["text", "html"])
+def test_slices_omit_all_links_by_default(monkeypatch, fmt):
+    links = [f"https://example.org/{i}" for i in range(23)]
+    monkeypatch.setattr(pages, "call", lambda *_: dict(status="ok", text="abcdef", description_html="<p>abcdef</p>",
+                                                        links=links, version="v"))
+    args = dict(project_id=pid, action="retrieve", key="roadmap", format=fmt)
+    assert pages.dispatch(None, args)["links"] == links
+    for offset in (0, 2):
+        segment = dict(args, limit=2, offset=offset, expected_version="v")
+        result = pages.dispatch(None, segment)
+        assert result["link_count"] == 23 and "links" not in result
+        assert pages.dispatch(None, dict(segment, include_links=True))["links"] == links
+    with pytest.raises(ValueError):
+        pages.dispatch(None, dict(args, include_links="false"))
+
+
+@pytest.mark.parametrize(("html", "expected"), [
+    ("<table><tr><th>Ждёт владельца</th></tr><tr><td>Тема 1</td></tr></table>"
+     "<h2>Ждёт владельца</h2><ul><li><p>A</p></li><li><p>B</p></li></ul><p>Other</p>", "A\nB"),
+    ("<p>Ждёт владельца</p><table><tr><td>Тема</td></tr></table>", ""),
+    ("<h2>🔴 Что ждет владельца (2)</h2><p>A</p><p>B</p><h2>Темы</h2><p>Other</p>", "A\nB"),
+    ("<p><strong>Ждёт владельца:</strong> Решение</p><p>Тема 1</p>", "Решение"),
+    ("<h3>Waiting for owner</h3><h3>Topic</h3><p>Other</p>", ""),
+    ("<p>Ждёт владельца</p><p>До раздела</p><h2>Ждёт владельца</h2><p>Список</p>", "Список"),
+])
+def test_owner_queue_excerpt(html, expected):
+    assert helpers["brief_excerpt"](html, "queue") == expected

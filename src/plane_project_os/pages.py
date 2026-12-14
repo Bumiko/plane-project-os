@@ -16,13 +16,15 @@ from .http import RATE, CONCURRENCY
 DEFAULT_SOCKET = "/run/plane-project-os-pages.sock"
 ARGUMENTS = {
     "list": {"per_page", "cursor"},
-    "retrieve": {"page_id", "key", "external_id", "external_source", "format", "offset", "limit", "expected_version"},
+    "retrieve": {"page_id", "key", "external_id", "external_source", "format", "offset", "limit",
+                 "expected_version", "include_links"},
     "update": {"page_id", "expected_version", "change", "name", "description_html"},
     "create": {"change", "external_id", "external_source", "description_html", "name", "access"},
 }
 DESCRIPTION = """Native Plane project Pages, NOT work items. Always pass project_id (UUID).
 list: optional cursor, per_page 1..100. Follow next_cursor. Returns IDs, titles, keys and text_sha256.
 retrieve: page_id (UUID) OR key (optional external_source). format=text, html or both (default).
+With limit, only link_count is sent unless include_links=true. Full reads include links by default.
 Use offset and limit with format=text/html, expected_version on continuation. Returns description_html, text, links, version (write guard)
 and SHA-256 of UTF-8 text with LF (text_sha256) and HTML (content_sha256). Use page_index for grouped navigation.
 Import files with page_import. A busy response means no write was started; respect retry_after.
@@ -87,6 +89,9 @@ def read_page(http, args):
     offset = data.pop("offset", 0)
     limit = data.pop("limit", None)
     expected = data.pop("expected_version", "")
+    include_links = data.pop("include_links", limit is None)
+    if type(include_links) is not bool:
+        raise ValueError("include_links must be boolean")
     if fmt not in ("text", "html", "both") or type(offset) is not int or offset < 0:
         raise ValueError("format=text/html/both, nonnegative offset")
     if limit is not None and (type(limit) is not int or not 1 <= limit <= 100000 or fmt == "both"):
@@ -110,6 +115,8 @@ def read_page(http, args):
         return out
     if expected and out["version"] != expected:
         return dict(status="conflict", written=False, version=out["version"])
+    if not include_links:
+        out["link_count"] = len(out.pop("links", []))
     if fmt != "both":
         field = "text" if fmt == "text" else "description_html"
         out.pop("description_html" if fmt == "text" else "text", None)

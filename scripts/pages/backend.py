@@ -316,7 +316,10 @@ def serve(payload):
             key = args["external_id"]
             if pid != SANDBOX or project.identifier != "MCPTEST" or not re.fullmatch(r"[0-9a-f]{32}", key):
                 return DENIED
-            if args.get("fixture") == "import":
+            if args.get("fixture") == "queue":
+                p = visible.filter(pk=args["page_id"], owned_by=user, external_source="project-os-pages",
+                                   external_id="queue", name="MCPTEST queue " + key).first()
+            elif args.get("fixture") == "import":
                 p = visible.filter(pk=args["page_id"], owned_by=user, external_source="project-os-pages",
                                    external_id="source/" + key, name="MCPTEST import & " + key).first()
             else:

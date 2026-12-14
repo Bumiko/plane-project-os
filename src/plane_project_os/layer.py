@@ -115,7 +115,8 @@ def _narrow(tool: Tool) -> Tool:
         params["properties"]["change"] = {"type": "object", "additionalProperties": {"type": "string"},
                                           "description": "reason, author, agent, locator, group_id"}
         params["properties"].update(key={"type": "string"}, format={"enum": ["both", "text", "html"]},
-                                    offset={"type": "integer"}, limit={"type": "integer"})
+                                    offset={"type": "integer"}, limit={"type": "integer"},
+                                    include_links={"type": "boolean"})
         params["required"] = ["action", "project_id"]
     return tool.model_copy(update={"description": START + "\n" + desc, "parameters": params})
 
@@ -488,10 +489,14 @@ def register_own_tools(mcp: FastMCP) -> None:
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def document_migrate(project_id: str, workitem_id: str, page_id: str, action: str = "preview",
-                         plan: str = "", change: dict[str, str] | None = None) -> dict:
+                         plan: str = "", change: dict[str, str] | None = None,
+                         target_state_id: str = "", target_state_name: str = "") -> dict:
         """Preview a legacy document and matching visible Page. Only with explicit approval, apply with
-        plan and change.reason to mark cancelled and append a link. Never deletes. Review differences."""
-        return _document_call(workflow.migrate, project_id, workitem_id, page_id, action, plan, change)
+        plan and change.reason to mark cancelled and append a link. Never deletes. Review differences.
+        If multiple cancelled states exist, use target_state_id or a unique target_state_name from
+        available_states on BOTH preview and apply. Inspect target_state before approval."""
+        return _document_call(workflow.migrate, project_id, workitem_id, page_id, action, plan, change,
+                              target_state_id, target_state_name)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     def project_guide(section: str = "skill") -> dict:

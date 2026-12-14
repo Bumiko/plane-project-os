@@ -137,7 +137,39 @@ def batch(http, project_id, records, change, action="preview", plan="", offset=0
                 next_offset=end if end < len(records) else None, plan=stamp, verified=True)
 
 
-def migrate(http, project_id, workitem_id, page_id, action="preview", plan="", change=None):
+def _cancel_target(states, current_id, linked, target_state_id, target_state_name):
+    choices = sorted(({"id": s["id"], "name": s["name"]} for s in states if s["group"] == "cancelled"),
+                     key=lambda v: (v["name"].casefold(), v["id"]))
+    current = next((s for s in states if s["id"] == current_id), None)
+
+    def conflict(code, reason):
+        return dict(status="conflict", written=False, code=code, reason=reason, available_states=choices)
+
+    if current and current["group"] == "cancelled" and linked:
+        return dict(status="unchanged", written=False, verified=True,
+                    target_state={"id": current["id"], "name": current["name"]})
+    if not current or current["group"] not in ("backlog", "unstarted", "started"):
+        return conflict("source_state_not_open", "Check the original card. Only open cards can be migrated.")
+    if not choices:
+        return conflict("no_cancelled_state", "This project has no state in the cancelled group.")
+    if target_state_id and target_state_name:
+        return conflict("two_selectors", "Pass target_state_id or target_state_name, not both.")
+    if target_state_id:
+        matches = [s for s in choices if s["id"] == target_state_id.strip()]
+    elif target_state_name:
+        matches = [s for s in choices if s["name"].strip().casefold() == target_state_name.strip().casefold()]
+    else:
+        matches = choices
+    if not matches:
+        return conflict("target_not_found", "Select a cancelled state from available_states in this project.")
+    if len(matches) != 1:
+        return conflict("ambiguous_target", "Choose target_state_id or a unique target_state_name from "
+                        "available_states. Use the same target for preview and apply.")
+    return dict(status="ready", target_state=matches[0])
+
+
+def migrate(http, project_id, workitem_id, page_id, action="preview", plan="", change=None,
+            target_state_id="", target_state_name=""):
     """Close only a matched legacy document. Keep its address, original body, history and files."""
     pid, iid, dest = map(documents.uid, (project_id, workitem_id, page_id))
     if action not in ("preview", "apply"):
@@ -152,17 +184,22 @@ def migrate(http, project_id, workitem_id, page_id, action="preview", plan="", c
         page = pages.dispatch(http, dict(project_id=pid, action="retrieve", page_id=dest))
         if page.get("status") != "ok":
             return page
-        if (page.get("access") != 0 or page.get("external_id") != old["external_id"]
-                or page.get("external_source") != "project-os-pages"):
-            return dict(status="conflict", written=False, reason="page visibility or key mismatch")
+        if page.get("access") != 0:
+            return dict(status="conflict", written=False, code="page_visibility",
+                        reason="The destination Page must be visible to the project. Check its audience.")
+        if page.get("external_id") != old["external_id"]:
+            return dict(status="conflict", written=False, code="key_mismatch",
+                        reason="The card and Page must have the same external_id.")
+        if page.get("external_source") != "project-os-pages":
+            return dict(status="conflict", written=False, code="source_mismatch",
+                        reason="Check the destination Page external_source.")
         states = _all_pages(http, f"/projects/{pid}/states/")
-        cancelled = [s["id"] for s in states if s["group"] == "cancelled"]
         body = documents.Content(old.get("description_html") or "")
-        if old.get("state") in cancelled and page["url"] in body.links:
-            return dict(status="unchanged", written=False, url=page["url"], verified=True)
-        if len(cancelled) != 1 or not any(s["id"] == old.get("state") and s["group"] in
-                                         ("backlog", "unstarted", "started") for s in states):
-            return dict(status="conflict", written=False, reason="check project states")
+        selection = _cancel_target(states, old.get("state"), page["url"] in body.links,
+                                   target_state_id, target_state_name)
+        if selection["status"] != "ready":
+            return dict(**selection, url=page["url"])
+        target = selection["target_state"]
         files_path = path + "attachments/"
         attachments = http.ok(http.get(files_path), "GET", files_path)
         if not isinstance(attachments, list):
@@ -173,25 +210,28 @@ def migrate(http, project_id, workitem_id, page_id, action="preview", plan="", c
                       files=all(a.get("external_source") == files.FILE_SOURCE and a.get("external_id")
                                 and a["external_id"] in digests for a in attachments))
         stamp = checksum([pid, iid, old.get("state"), old.get("updated_at"), documents.version(old),
-                          dest, page["version"], cancelled, checks, sorted(a["id"] for a in attachments)])
-        preview = dict(checks=checks, written=False, url=page["url"], task=documents.item_url(http, pid, iid))
+                          dest, page["version"], target, checks, sorted(a["id"] for a in attachments)])
+        preview = dict(target_state=target, checks=checks, written=False, url=page["url"], task=documents.item_url(http, pid, iid))
         if not all(checks.values()):
             return dict(status="needs_review", **preview)
         if action == "preview":
             return dict(status="preview", plan=stamp, **preview)
         meta = history.metadata(change)
-        if stamp != plan or not meta.get("reason"):
-            return dict(status="conflict", **preview)
+        if stamp != plan:
+            return dict(status="conflict", code="stale_plan", **preview,
+                        reason="Preview again. The card, Page, attachments or target may have changed.")
+        if not meta.get("reason"):
+            return dict(status="conflict", code="missing_reason", reason="Supply change.reason.", **preview)
         history.record(http, old)
         html = old["description_html"] + '<p><a href="' + escape(page["url"]) + '">Перенесено в Pages</a></p>'
-        http.ok(http.request("PATCH", path, json=dict(state=cancelled[0], description_html=html),
+        http.ok(http.request("PATCH", path, json=dict(state=target["id"], description_html=html),
                              write=True), "PATCH", path)
         try:
             fresh = documents.get_item(http, pid, iid)
         except (OSError, RateLimited, PlaneHTTPError):
             return dict(status="updated_unverified", written=True, verified=False)
         after = documents.Content(fresh["description_html"])
-        ok = (fresh["state"] == cancelled[0] and after.text.startswith(body.text)
+        ok = (fresh["state"] == target["id"] and after.text.startswith(body.text)
               and set(body.links + [page["url"]]) <= set(after.links))
-        return dict(status="updated", written=True, verified=ok, url=page["url"],
-                    **history.after(http, fresh, "migrate", {**meta, "page_id": dest}))
+        return dict(status="updated", written=True, verified=ok, url=page["url"], target_state=target,
+                    **history.after(http, fresh, "migrate", {**meta, "page_id": dest, "target_state": target}))

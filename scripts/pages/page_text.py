@@ -1,5 +1,6 @@
 """Pure text extraction shared by the adapter's list and retrieve paths."""
 import hashlib
+import re
 from html.parser import HTMLParser
 
 
@@ -65,7 +66,6 @@ def scan_text(rows, args, details, version, urls):
     scanned = size = 0
     last = None
     more = False
-    import re
     pattern = re.compile(re.escape(text), re.IGNORECASE)
     for row in rows:
         if len(hits) >= args["limit"] or scanned >= 200 or size >= 8_000_000:
@@ -85,11 +85,89 @@ def scan_text(rows, args, details, version, urls):
     return dict(status="ok", scanned=scanned, results=hits, next_cursor=last if more else None)
 
 
+class QueueBlocks(HTMLParser):
+    """Keep section boundaries. A column heading in the topics table is not a section."""
+    def __init__(self):
+        super().__init__()
+        self.blocks = []
+        self.parts = []
+        self.heading = False
+        self.skip = 0
+
+    def flush(self):
+        line = " ".join("".join(self.parts).split())
+        if line:
+            self.blocks.append(("heading" if self.heading else "text", line))
+        self.parts.clear()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("table", "pre", "nav"):
+            self.skip += 1
+            if self.skip == 1:
+                self.flush()
+                self.blocks.append(("boundary", ""))
+        elif not self.skip:
+            if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                self.flush()
+                self.heading = True
+            elif tag in ("br", "p", "li", "div", "hr"):
+                self.flush()
+                if tag == "hr":
+                    self.blocks.append(("boundary", ""))
+
+    def handle_endtag(self, tag):
+        if tag in ("table", "pre", "nav"):
+            self.skip = max(0, self.skip - 1)
+        elif not self.skip:
+            if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                self.flush()
+                self.heading = False
+            elif tag in ("p", "li", "div"):
+                self.flush()
+            elif tag in ("ol", "ul"):
+                self.flush()
+                self.blocks.append(("boundary", ""))
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+
+OWNER = re.compile(
+    r"^[🔴🔹•#\s]*(?:\d+[.)]\s*)?(?:(?:что\s+)?жд[ёе]т владельца|нужно решение|"
+    r"waiting for owner|owner decisions)(?:\s*\(\d+\))?(?:\s*[:—–-]\s*|$)", re.I)
+
+
+def owner_excerpt(html):
+    parser = QueueBlocks()
+    parser.feed(html or "")
+    parser.close()
+    parser.flush()
+    blocks = parser.blocks
+    for kind in ("heading", "text"):
+        for i, (role, line) in enumerate(blocks):
+            if role != kind or not (marker := OWNER.match(line)):
+                continue
+            inline = line[marker.end():]
+            if inline:
+                return inline[:350]
+            items = []
+            for tag, item in blocks[i+1:]:
+                if tag != "text" or OWNER.match(item):
+                    break
+                items.append(item)
+                if sum(map(len, items)) >= 350:
+                    break
+            if items:
+                return "\n".join(items)[:350]
+    return ""
+
+
 def brief_excerpt(html, key):
-    import re
+    if key == "queue":
+        return owner_excerpt(html)
     lines = [line.strip() for line in ExtractText(html or "", ()).text().splitlines() if line.strip()]
     labels = {"vision": "цель|goal|purpose", "roadmap": "текущий этап|сейчас|current stage|current phase",
-              "queue": "ждёт владельца|ждет владельца|нужно решение|waiting for owner|owner decisions",
               "rules": "главный источник|source of truth"}
     if key not in labels:
         return ""

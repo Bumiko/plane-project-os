@@ -146,12 +146,20 @@ async def check_documents(c, pid, task_id):
     if dest.get("status") == "created":
         try:
             pair = dict(project_id=pid, workitem_id=iid, page_id=dest["id"])
-            _, preview = await call(c, "document_migrate", pair)
+            _, rejected = await call(c, "document_migrate", dict(pair, target_state_name="missing-" + RUN))
+            states = rejected.get("available_states") or []
+            check("migration state diagnostics", rejected.get("code") == "target_not_found"
+                  and rejected.get("written") is False and bool(states))
+            if not states:
+                return
+            target = states[0]
+            _, preview = await call(c, "document_migrate", dict(pair, target_state_name=target["name"]))
             check("migration preview", preview.get("status") == "preview", preview.get("status"))
             if preview.get("plan"):
                 _, migrated = await call(c, "document_migrate", dict(pair, action="apply",
-                         plan=preview["plan"], change={"reason": "MCPTEST migration"}))
-                check("verified old document migration", migrated.get("verified"), migrated.get("status"))
+                         plan=preview["plan"], target_state_id=target["id"], change={"reason": "MCPTEST migration"}))
+                check("verified old document migration", migrated.get("verified") and
+                      migrated.get("target_state") == target == preview.get("target_state"), migrated.get("status"))
         finally:
             clean = pages.exchange({"token": PlaneHTTP.from_context().headers["X-Api-Key"], "workspace": PlaneHTTP.from_context().workspace,
                                     "args": dict(action="cleanup_test", project_id=pid, external_id=RUN,
@@ -321,6 +329,37 @@ async def check_import(c, pid):
                                                for row in pages.inventory(http, pid)))
 
 
+async def check_queue(c, pid):
+    from plane_project_os import pages
+    if pid != SANDBOX_ID:
+        raise RuntimeError("MCPTEST only")
+    html = ('<table><tbody><tr><th><p>Ждёт владельца</p></th></tr>'
+            '<tr><td><p>Topic row</p></td></tr></tbody></table>'
+            '<h2>Ждёт владельца</h2><ul><li><p>Alpha</p></li><li><p>Beta</p></li></ul>'
+            '<h2>Other</h2><p><a href="https://example.org/one">One</a> '
+            '<a href="https://example.org/two">Two</a></p>')
+    _, page = await call(c, "page", dict(action="create", project_id=pid, external_id="queue",
+                         description_html=html, name="MCPTEST queue " + RUN, change={"reason": "queue fixture"}))
+    check("queue fixture created", page.get("status") == "created", page.get("status"))
+    if page.get("status") != "created":
+        return
+    try:
+        _, summary = await call(c, "project_brief", dict(project_id=pid))
+        excerpt = summary.get("pages", {}).get("queue", {}).get("excerpt", "")
+        check("owner list excludes topics", excerpt.splitlines() == ["Alpha", "Beta"])
+        args = dict(action="retrieve", project_id=pid, page_id=page["id"], format="text", limit=5)
+        _, short = await call(c, "page", args)
+        _, linked = await call(c, "page", dict(args, include_links=True))
+        check("compact slice omits URLs", short.get("link_count") == 2 and "links" not in short
+              and len(linked.get("links", [])) == 2 and short.get("text") == linked.get("text"))
+    finally:
+        http = PlaneHTTP.from_context()
+        clean = pages.exchange({"token": http.headers["X-Api-Key"], "workspace": http.workspace,
+                                "args": dict(action="cleanup_test", project_id=pid, external_id=RUN,
+                                             fixture="queue", page_id=page["id"])})
+        check("queue fixture cleanup", clean.get("status") == "clean")
+
+
 async def main() -> None:
     http = PlaneHTTP.from_context()
     pid = sandbox(http)
@@ -331,6 +370,7 @@ async def main() -> None:
               str(sorted(names)))
         await check_pages(c, pid)
         await check_import(c, pid)
+        await check_queue(c, pid)
 
         k1 = f"{RUN}-1"
         _, r = await call(c, "task_upsert", {"project_id": pid, "external_source": SRC, "external_id": k1,
