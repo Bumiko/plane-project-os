@@ -44,10 +44,12 @@ def convert(cmd, data):
     if not isinstance(result, dict) or not {"binary", "html", "json"} <= result.keys():
         error = result.get("error", {}) if isinstance(result, dict) else {}
         stage = error.get("stage")
-        if stage not in ("html_encode", "base_decode", "merge", "verify", "render"):
+        if stage not in ("stdin_read", "stdin_parse", "html_encode", "base_decode", "merge", "verify", "render"):
             stage = "editor"
         code = error.get("code")
         conversion = {
+            "stdin_read": "Editor could not finish reading the input stream",
+            "stdin_parse": "Editor received incomplete or invalid JSON on stdin",
             "html_encode": "Could not convert the supplied HTML to an editor document",
             "base_decode": "Could not decode the existing page's Yjs document before applying the edit",
             "merge": "Could not merge the edit into the existing Yjs document",

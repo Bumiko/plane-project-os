@@ -1,9 +1,7 @@
 // Use the exact editor bundled with Plane, in an isolated networkless process.
-import {readFileSync} from "node:fs";
 import {getBinaryDataFromDocumentEditorHTMLString as encode,
         getAllDocumentFormatsFromDocumentEditorBinaryData as decode} from "@plane/editor/server";
 import * as Y from "yjs";
-const {name, description_html, base, append} = JSON.parse(readFileSync(0, "utf8"));
 // Y.XmlElement.clone() only copies string attributes. Keep heading levels,
 // list start numbers and other non-string attributes during edits.
 function copyNode(node) {
@@ -15,8 +13,15 @@ function copyNode(node) {
   copy.insert(0, node.toArray().map(copyNode));
   return copy;
 }
-let stage = "html_encode";
+// Docker delivers stdin in chunks on a nonblocking pipe. Wait for EOF before
+// decoding UTF-8 so a split multibyte character or a slow writer is safe.
+let stage = "stdin_read";
 try {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  stage = "stdin_parse";
+  const {name, description_html, base, append} = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  stage = "html_encode";
   let binary = encode(description_html, name);
   // Keep the CRDT lineage. An older browser must not merge the whole old text back as a second document.
   if (base) {

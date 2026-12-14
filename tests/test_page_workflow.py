@@ -178,3 +178,12 @@ def test_existing_document_failure_is_actionable(monkeypatch):
     _, error = bridge.convert([], {"description_html": "<p>new</p>"})
     assert error["stage"] == "base_decode" and "existing page" in error["reason"]
     assert not error["written"]
+
+
+@pytest.mark.parametrize("stage,hint", [("stdin_read", "stream"), ("stdin_parse", "JSON")])
+def test_editor_input_errors_are_safe(monkeypatch, stage, hint):
+    from scripts.pages import bridge
+    monkeypatch.setattr(bridge, "run", lambda *_: {"error": {"stage": stage, "code": "conversion_failed"}})
+    _, error = bridge.convert([], {"description_html": "private" * 20000})
+    assert error["stage"] == stage and hint in error["reason"] and error["html_bytes"] == 140000
+    assert not error["written"] and "private" not in str(error)

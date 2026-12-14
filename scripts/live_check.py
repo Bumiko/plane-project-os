@@ -152,8 +152,12 @@ async def check_pages(c, pid):
     from plane_project_os import pages
     if pid != SANDBOX_ID:
         raise RuntimeError("MCPTEST only")
+    # Each update sends the previous editor state alongside the new HTML.
+    # Exercise large inputs even when the requested edit is much smaller.
+    initial = "<h2>Проверка Pages</h2><p>Текст &amp; данные " + RUN + "</p>"
+    initial += "<p>" + "x" * (88 * 1024 - len(initial.encode()) - 7) + "</p>"
     args = dict(action="create", project_id=pid, external_source=SRC, external_id=RUN,
-                name="MCPTEST R&D " + RUN, description_html="<h2>Проверка Pages</h2><p>Текст &amp; данные " + RUN + "</p>")
+                name="MCPTEST R&D " + RUN, description_html=initial)
     attempts = await asyncio.gather(*(call(c, "page", args) for _ in range(3)))
     doc = next((out for err, out in attempts if not err and out.get("status") == "created"), {})
     made = doc.get("verified")
@@ -162,7 +166,7 @@ async def check_pages(c, pid):
           and all(not err and (out.get("status") in ("created", "unchanged") and out.get("id") == doc.get("id")
                   or out.get("status") == "busy" and out.get("written") is False) for err, out in attempts),
           str([out.get("status") if isinstance(out, dict) else str(out)[:60] for _, out in attempts]))
-    check("нативная страница создана и перечитана", made, str(doc)[:240])
+    check("88 KiB native page created and verified", made and len(initial.encode()) == 88 * 1024, str(doc)[:240])
     if not made:
         raise RuntimeError("native page check failed")
     try:
@@ -177,22 +181,28 @@ async def check_pages(c, pid):
         check("повтор без дубля", repeat.get("status") == "unchanged" and repeat.get("id") == doc["id"], str(repeat))
         args2 = dict(project_id=pid, page_id=doc["id"])
         meta = dict(reason="MCPTEST: изменение по основанию", group_id=RUN, locator="test §1")
-        prefix = "Версия 2 " + "данные " * 2600
-        body = prefix + "x" * (34 * 1024 - len(("<p>" + prefix + "</p>").encode()))
-        edit = dict(**args2, expected_version=read["version"], change=meta, description_html=f"<p>{body}</p>")
-        _, changed = await call(c, "page_edit", edit)
-        check("редактирование без смены UUID", changed.get("verified") and changed["id"] == doc["id"]
-              and changed.get("revision") == 2, str(changed)[:230])
-        _, conflict = await call(c, "page", dict(edit, action="update"))
-        check("устаревшая версия отклонена", conflict.get("status") == "conflict", str(conflict)[:160])
-        _, latest = await call(c, "page", dict(action="retrieve", **args2))
-        check("новый текст и редактор", latest.get("text") == body and latest.get("editor_binary"))
-        check("34 KiB HTML edit and text digest", len(edit["description_html"].encode()) == 34 * 1024
-              and latest.get("text_sha256") == hashlib.sha256(body.encode()).hexdigest())
+        latest = read
+        for revision, size in enumerate((34, 68, 110), start=2):
+            prefix = f"Версия {revision} " + "данные для проверки & итог " * (size * 18)
+            escaped = prefix.replace("&", "&amp;")
+            padding = "x" * (size * 1024 - len(("<p>" + escaped + "</p>").encode()))
+            body = prefix + padding
+            edit = dict(**args2, expected_version=latest["version"], change=meta,
+                        description_html=f"<p>{escaped}{padding}</p>")
+            _, changed = await call(c, "page_edit", edit)
+            check(f"{size} KiB edit keeps page UUID", changed.get("verified") and changed["id"] == doc["id"]
+                  and changed.get("revision") == revision, str(changed)[:230])
+            if revision == 2:
+                _, conflict = await call(c, "page", dict(edit, action="update"))
+                check("устаревшая версия отклонена", conflict.get("status") == "conflict", str(conflict)[:160])
+            _, latest = await call(c, "page", dict(action="retrieve", **args2))
+            check(f"{size} KiB HTML edit and text digest", len(edit["description_html"].encode()) == size * 1024
+                  and latest.get("text") == body and latest.get("editor_binary")
+                  and latest.get("text_sha256") == hashlib.sha256(body.encode()).hexdigest())
         upload = dict(**args2, action="upload", filename="протокол.txt", text="Файл " + RUN,
                       change=meta, expected_version=latest["version"])
         _, sent = await call(c, "page_attachment", upload)
-        check("вложение в нативную страницу", sent.get("verified") and sent.get("revision") == 3,
+        check("вложение в нативную страницу", sent.get("verified") and sent.get("revision") == 5,
               str(sent)[:220])
         if sent.get("verified"):
             aid = sent["attachment"]["attachment_id"]
@@ -205,13 +215,13 @@ async def check_pages(c, pid):
                   base64.b64decode(got["data_base64"]) == upload["text"].encode())
             _, stored = await call(c, "page", dict(**args2, action="retrieve"))
             check("видимая ссылка и исходный текст", sent["attachment"]["url"] in stored["links"]
-                  and "Версия 2" in stored["text"] and "протокол.txt" in stored["text"])
+                  and "Версия 4" in stored["text"] and "протокол.txt" in stored["text"])
             _, log = await call(c, "page_history", dict(**args2, revision=2))
             check("история и основание правки", log.get("change") == meta and "Версия 2" in log["description_html"])
             _, back = await call(c, "page_restore", dict(**args2, revision=1, change=meta,
                                                         expected_version=stored["version"]))
             _, final = await call(c, "page", dict(**args2, action="retrieve"))
-            check("возврат создаёт четвёртую версию", back.get("revision") == 4 and
+            check("возврат создаёт шестую версию", back.get("revision") == 6 and
                   final["text"] == read["text"] and len(final["attachments"]) == 1, str(back)[:150])
             check("restore retains heading levels", "<h2" in final["description_html"])
         _, scan = await call(c, "project_review", dict(project_id=pid, action="scan"))
