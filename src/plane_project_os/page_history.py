@@ -1,4 +1,5 @@
 """Versioned HTML, titles, evidence and file references. Plane page ACL is checked before every lookup."""
+import hashlib
 import json
 import sqlite3
 
@@ -28,6 +29,7 @@ def add(db, params, data, action, change):
     rev = last["rev"] + 1 if last else 1
     fields = ("id", "name", "description_html", "version", "attachments", "updated_at", "native_revision")
     body = {k: data[k] for k in fields if k in data}
+    body["content_sha256"] = hashlib.sha256(data["description_html"].encode("utf-8")).hexdigest()
     if action == "observed" and not last:
         action = "baseline"
     db.execute("INSERT INTO page_revisions VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -81,6 +83,8 @@ def versions(http, project_id, page_id, revision=0, before=0, offset=0, impact=F
                 return {"status": "not_found"}
             snap = json.loads(row["snapshot"])
             html = snap.pop("description_html")
+            # Old snapshots predate the separate content hash.
+            snap.setdefault("content_sha256", hashlib.sha256(html.encode("utf-8")).hexdigest())
             if offset > len(html):
                 raise ValueError("offset past end")
             return {**result, "snapshot": snap, "revision": revision, "action": row["action"],

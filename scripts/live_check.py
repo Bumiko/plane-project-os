@@ -153,9 +153,15 @@ async def check_pages(c, pid):
     if pid != SANDBOX_ID:
         raise RuntimeError("MCPTEST only")
     args = dict(action="create", project_id=pid, external_source=SRC, external_id=RUN,
-                name="MCPTEST " + RUN, description_html="<h2>Проверка Pages</h2><p>Текст &amp; данные " + RUN + "</p>")
-    err, doc = await call(c, "page", args)
-    made = not err and doc.get("status") == "created" and doc.get("verified")
+                name="MCPTEST R&D " + RUN, description_html="<h2>Проверка Pages</h2><p>Текст &amp; данные " + RUN + "</p>")
+    attempts = await asyncio.gather(*(call(c, "page", args) for _ in range(3)))
+    doc = next((out for err, out in attempts if not err and out.get("status") == "created"), {})
+    made = doc.get("verified")
+    check("параллельное создание без повторной записи",
+          sum(not err and out.get("status") == "created" for err, out in attempts) == 1
+          and all(not err and (out.get("status") in ("created", "unchanged") and out.get("id") == doc.get("id")
+                  or out.get("status") == "busy" and out.get("written") is False) for err, out in attempts),
+          str([out.get("status") if isinstance(out, dict) else str(out)[:60] for _, out in attempts]))
     check("нативная страница создана и перечитана", made, str(doc)[:240])
     if not made:
         raise RuntimeError("native page check failed")
@@ -164,6 +170,9 @@ async def check_pages(c, pid):
         check("заголовок, HTML, Yjs и адрес /pages/", read.get("name") == args["name"]
               and "Текст & данные " + RUN in read.get("text", "") and read.get("editor_binary")
               and "/pages/" + doc["id"] in read.get("url", ""), str(read)[:220])
+        import hashlib
+        check("хеш HTML доступен при чтении и записи", doc.get("content_sha256") ==
+              hashlib.sha256(read["description_html"].encode()).hexdigest() == read.get("content_sha256"))
         _, repeat = await call(c, "page", args)
         check("повтор без дубля", repeat.get("status") == "unchanged" and repeat.get("id") == doc["id"], str(repeat))
         args2 = dict(project_id=pid, page_id=doc["id"])
@@ -200,6 +209,7 @@ async def check_pages(c, pid):
             _, final = await call(c, "page", dict(**args2, action="retrieve"))
             check("возврат создаёт четвёртую версию", back.get("revision") == 4 and
                   final["text"] == read["text"] and len(final["attachments"]) == 1, str(back)[:150])
+            check("restore retains heading levels", "<h2" in final["description_html"])
         _, scan = await call(c, "project_review", dict(project_id=pid, action="scan"))
         check("project_review видит Pages", any(x["id"] == doc["id"] for x in scan.get("pages", [])))
         if scan.get("run_id"):
@@ -218,15 +228,48 @@ async def check_pages(c, pid):
               and not after.get("next_cursor") and not any(r["id"] == doc["id"] for r in after["results"]))
 
 
+async def check_import(c, pid):
+    import base64
+    import hashlib
+    from plane_project_os import pages
+
+    if pid != SANDBOX_ID:
+        raise RuntimeError("MCPTEST only")
+    data = b"R&D\r\nA    B\n" + RUN.encode()
+    digest = hashlib.sha256(data).hexdigest()
+    args = dict(project_id=pid, filename="fixture.txt", data_base64=base64.b64encode(data).decode(),
+                sha256=digest, key=RUN, title="MCPTEST import & " + RUN, change={"reason": "Sandbox fixture"})
+    try:
+        err, imported = await call(c, "page_import", args)
+        check("импорт из байтов с проверкой оригинала", not err and imported.get("verified")
+              and imported.get("file_sha256") == digest, str(imported)[:280])
+        if not err and imported.get("verified"):
+            _, repeat = await call(c, "page_import", args)
+            check("повтор импорта", repeat.get("status") == "unchanged" and repeat["id"] == imported["id"])
+            _, tree = await call(c, "page_index", dict(project_id=pid))
+            check("навигация связывает источник", imported["url"] in tree.get("description_html", ""))
+    finally:
+        http = PlaneHTTP.from_context()
+        for row in pages.inventory(http, pid):
+            if row["external_id"] == "source/" + RUN and row["name"] == args["title"]:
+                result = pages.exchange({"token": http.headers["X-Api-Key"], "workspace": http.workspace,
+                                         "args": dict(action="cleanup_test", project_id=pid, fixture="import",
+                                                      external_id=RUN, page_id=row["id"])})
+                check("удалён тестовый импорт", result.get("status") == "clean")
+        check("песочница чиста от импорта", all(row["external_id"] != "source/" + RUN
+                                               for row in pages.inventory(http, pid)))
+
+
 async def main() -> None:
     http = PlaneHTTP.from_context()
     pid = sandbox(http)
     mcp = apply(get_stdio_mcp())
     async with Client(mcp) as c:
         names = {t.name for t in await c.list_tools()}
-        check("каталог: 29 инструментов, свои на месте", len(names) == 29 and {"page", "page_attachment", "page_edit", "page_history", "page_restore", "project_guide", "task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite", "item_history", "item_restore", "project_review"} <= names,
+        check("каталог: 31 инструмент, свои на месте", len(names) == 31 and {"page", "page_import", "page_index", "page_attachment", "page_edit", "page_history", "page_restore", "project_guide", "task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite", "item_history", "item_restore", "project_review"} <= names,
               str(sorted(names)))
         await check_pages(c, pid)
+        await check_import(c, pid)
 
         k1 = f"{RUN}-1"
         _, r = await call(c, "task_upsert", {"project_id": pid, "external_source": SRC, "external_id": k1,
@@ -314,7 +357,7 @@ def entrypoint_check() -> None:
             return {t.name for t in await c.list_tools()}
 
     names = asyncio.run(go())
-    check("точка входа stdio: 29 инструментов", len(names) == 29 and "page" in names, str(sorted(names)))
+    check("точка входа stdio: 31 инструмент", len(names) == 31 and "page" in names, str(sorted(names)))
 
 
 def cleanup() -> None:

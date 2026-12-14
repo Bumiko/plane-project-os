@@ -6,7 +6,6 @@ import asyncio
 import base64
 import hashlib
 import io
-from html import escape
 import json
 from pathlib import Path
 
@@ -68,54 +67,27 @@ async def send(client, source, file_args):
     return result
 
 
-async def send_page(client, source, file_args, page_id=""):
-    """Import into native Pages. Reuse the stable key and verify bytes on retry."""
+async def send_page(client, source, file_args, page_id="", transcript=False):
     change = {"reason": "Импорт исходного файла", "agent": "plane-import", "locator": file_args["filename"]}
-    pid = file_args["project_id"]
-    result = {}
+    data = base64.b64decode(file_args["data_base64"], validate=True)
+    digest = hashlib.sha256(data).hexdigest()
     if source:
-        cursor, seen = "", set()
-        while True:
-            args = dict(action="list", project_id=pid, per_page=100)
-            if cursor:
-                args["cursor"] = cursor
-            listing = (await client.call_tool("page", args)).structured_content
-            if not listing or listing.get("status") != "ok":
-                raise ValueError("не удалось проверить список Pages")
-            for row in listing["results"]:
-                if row.get("external_source") == "project-os-pages" and row.get("external_id") == source["key"]:
-                    if page_id:
-                        raise ValueError("неоднозначный ключ страницы")
-                    page_id = row["id"]
-                elif row["name"].casefold() == source["title"].casefold():
-                    raise ValueError("страница с таким заголовком уже существует под другим ключом")
-            if not listing.get("next_page_results"):
-                break
-            cursor = listing.get("next_cursor")
-            if not cursor or cursor in seen:
-                raise ValueError("неполный список Pages")
-            seen.add(cursor)
-        if not page_id:
-            html = "<p>" + escape(source["text"]).replace("\r\n", "\n").replace("\n", "<br>") + "</p>"
-            new = (await client.call_tool("page", dict(action="create", project_id=pid, external_id=source["key"],
-                    external_source="project-os-pages", name=source["title"], description_html=html,
-                    change=change))).structured_content
-            if not new or not new.get("verified") or new.get("history_warning"):
-                return {"source": new}
-            page_id = new["id"]
-    current = (await client.call_tool("page", dict(project_id=pid, action="retrieve",
-                                                    page_id=uid(page_id)))).structured_content
-    if not current or current.get("status") != "ok" or current.get("history_warning"):
-        return {"status": "incomplete"}
-    if source:
-        expected = " ".join(source["text"].split())
-        actual = " ".join(current["text"].split())
-        if (current["name"] != source["title"] or current["external_id"] != source["key"] or
-                (expected != actual and not (current.get("attachments") and actual.startswith(expected + " ")))):
-            return {"status": "conflict", "url": current["url"]}
-    result["source"] = {k: current[k] for k in ("id", "name", "url", "version")}
-    result["attachment"] = (await client.call_tool("page_attachment", dict(file_args, action="upload",
-               page_id=page_id, expected_version=current["version"], change=change))).structured_content
+        request = dict(file_args, title=source["title"], key=source["key"].removeprefix("source/"),
+                       sha256=digest, change=change)
+        if transcript:
+            request["transcript"] = source["text"]
+        result = (await client.call_tool("page_import", request)).structured_content
+    else:
+        args = dict(project_id=file_args["project_id"], page_id=uid(page_id))
+        current = (await client.call_tool("page", dict(args, action="retrieve"))).structured_content
+        if not current or current.get("status") != "ok" or current.get("history_warning"):
+            return {"status": "incomplete", "verified": False}
+        upload = dict(file_args, action="upload", page_id=page_id, expected_version=current["version"], change=change)
+        result = (await client.call_tool("page_attachment", upload)).structured_content
+    if not result or not result.get("verified") or result.get("history_warning"):
+        return {**(result or {"status": "incomplete"}), "verified": False}
+    if result.get("attachment", {}).get("sha256") != digest:
+        return {**result, "verified": False, "status": "checksum_mismatch"}
     return result
 
 
@@ -152,11 +124,11 @@ def main():
         async with Client(transport, auth="oauth" if args.mcp_url else None) as client:
             if args.item:
                 return await send(client, source, file_args)
-            return await send_page(client, source, file_args, args.page)
+            return await send_page(client, source, file_args, args.page, bool(args.transcript))
 
     result = asyncio.run(upload())
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    if not (result.get("attachment") or {}).get("verified"):
+    if not (result["attachment"].get("verified") if args.item and result.get("attachment") else result.get("verified")):
         raise SystemExit(1)
 
 

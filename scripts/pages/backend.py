@@ -261,8 +261,12 @@ def serve(payload):
             key = args["external_id"]
             if pid != SANDBOX or project.identifier != "MCPTEST" or not re.fullmatch(r"[0-9a-f]{32}", key):
                 return DENIED
-            p = visible.filter(pk=args["page_id"], owned_by=user, external_source="live-check",
-                               external_id=key, name="MCPTEST " + key).first()
+            if args.get("fixture") == "import":
+                p = visible.filter(pk=args["page_id"], owned_by=user, external_source="project-os-pages",
+                                   external_id="source/" + key, name="MCPTEST import & " + key).first()
+            else:
+                p = visible.filter(pk=args["page_id"], owned_by=user, external_source="live-check",
+                                   external_id=key, name="MCPTEST R&D " + key).first()
             if not p or Page.objects.filter(parent=p).exists() or ProjectPage.objects.filter(page=p).count() != 1:
                 return DENIED
             for f in assets(p, pid):

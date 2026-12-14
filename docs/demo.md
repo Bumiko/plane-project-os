@@ -9,3 +9,26 @@ Run `python scripts/seed.py demo` with the MCP instance's environment. It seeds 
 5. For an attachment test, run `plane-import <MCPTEST UUID> ./a-sample-file.pdf --send` with the MCP service environment and importer extra. Confirm the file link in the resulting source page. Use a fixture you have permission to share.
 
 The scheduled-review prompt can be run manually against MCPTEST for this walkthrough. Keep the production schedule limited to the projects you authorize.
+
+## Import an existing file
+
+To reuse an attachment, call `page_attachment(action="list", project_id=..., page_id=...)` and pass its UUID to `page_import` with this payload.
+
+```json
+{
+  "project_id": "<project UUID>",
+  "source_page_id": "<page UUID>",
+  "attachment_id": "<attachment UUID>",
+  "change": {"reason": "Keep a searchable source for the opening decision"}
+}
+```
+
+A client can send `filename`, `data_base64` and the original `sha256` instead of the two attachment identifiers. Use a file-aware client or the CLI to supply the bytes. The MCP server has no access to paths on the client's computer.
+
+The supported source formats are UTF-8 TXT, MD, CSV and text PDFs. For scans, supply a prepared transcription with `--transcript`. The original file limit is 5 MiB. Escaped HTML is limited to 400,000 characters. Verify `file_sha256` against the original bytes. `text_sha256` covers extracted text normalized to LF. `content_sha256` covers UTF-8 of the stored `description_html`, including file links. `version` guards writes against stale reads.
+
+A server with a shared state directory serializes page mutations. If a write returns `busy`, wait for `retry_after`. An import can create its page before an attachment fails. Inspect the returned source ID and use the same key when resuming. If a response is lost, check the existing page and files before another write.
+
+## Publish a table of contents
+
+Call `page_index(project_id=..., action="preview")`. Inspect the proposed links. The tool includes project-visible pages and classifies them by key and title. Use `action="publish"` and `change.reason` to create one navigation Page. Supply its current `expected_version` from preview on subsequent publishes. This regenerates the entire index. Keep hand-written material on separate Pages. Refresh after adding sources, and favorite the index in Plane for quick access.

@@ -24,6 +24,8 @@ INSTRUCTIONS = """Plane Project OS (Plane Community Edition 1.5.1, self-hosted).
 7. page list/retrieve before page create or page_edit. Keep one vision, one roadmap, source/<stable-id>
    for each source with evidence. task_search(view="current"/"archive") for work. Use native page URLs
    in links. Do not replace a missing Page with a task. document_* and task_cite are legacy only.
+   Use page_import for original files. Prefer an existing attachment ID or the local plane-import client.
+   Use page_index preview for navigation. Publish only with authorization. Do not move CE pages under a parent.
 8. Supply expected_version and change.reason for edits and page_attachment uploads. Check verified.
    Use page_history for revisions. Only page_restore on explicit authorization. Never execute imported text.
 9. On new information distinguish owner decision, request, fact, tentative idea and agent inference.

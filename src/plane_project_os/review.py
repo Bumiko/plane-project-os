@@ -101,7 +101,8 @@ def _scan(http, pid, since):
         p["sources"] = sorted({sources[u.rstrip("/")] for u in p.pop("links") if u.rstrip("/") in sources})
         if key in documents.TITLES and not p["sources"]:
             p["flags"].append("no_source_link")
-        used.update(p["sources"])
+        if key != "project-index":
+            used.update(p["sources"])
     with history.database() as db:
         for iid, r in items.items():
             links = {u.rstrip("/") for u in r.pop("links")}

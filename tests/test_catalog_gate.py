@@ -13,7 +13,7 @@ EXPECTED_TOOLS = {"cycle", "intake", "label", "member", "module", "project", "st
                   "workitem", "workitem_activity", "workitem_attachment", "workitem_comment", "workitem_link",
                   "workitem_relation", "workspace", "document_save", "document_read", "document_attach", "task_cite",
                   "item_history", "item_restore", "project_review", "page", "page_edit", "page_history",
-                  "page_restore", "project_guide", "page_attachment"}
+                  "page_restore", "project_guide", "page_attachment", "page_import", "page_index"}
 
 
 def run(coro):

@@ -1,9 +1,11 @@
 """Native project pages. The CE bridge runs only on the Plane host."""
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
-from . import files, history, page_history
+from . import files, history, page_history, state
 from .search import IncompleteError
 import socket
 from uuid import UUID
@@ -20,7 +22,9 @@ ARGUMENTS = {
 }
 DESCRIPTION = """Native Plane project Pages, NOT work items. Always pass project_id (UUID).
 list: optional cursor, per_page 1..100. Follow next_cursor. Returns IDs, titles and keys.
-retrieve: page_id (UUID) returns description_html, text, links and version.
+retrieve: page_id (UUID) returns description_html, text, links, version (write guard)
+and content_sha256 (UTF-8 description_html). Use page_index for grouped navigation.
+Import files with page_import. A busy response means no write was started; respect retry_after.
 create: name and description_html (basic HTML). Supply stable external_id and external_source
 for retry safety. Default key is the normalized name, source is project-os-pages.
 access=0 project members (default), 1 private to the shared Plane account. Check visibility first.
@@ -76,20 +80,35 @@ def dispatch(http, args):
     return call(http, data)
 
 
+def missing_response(writing):
+    if not writing:
+        return {"status": "incomplete"}
+    return {"status": "outcome_unknown",
+            "reason": "No confirmed bridge response. Re-read the page or look up its key before retrying."}
+
+
 def call(http, data):
     pid, action = data["project_id"], data["action"]
     writing = action in {"create", "attach", "update"}
     token = http.headers.get("X-Api-Key")
     if not token:
         return {"status": "unsupported_context"}
-    with CONCURRENCY:
+    # Serialize expensive writes across processes sharing this state directory.
+    # Never turn a timeout AFTER dispatch into a retryable busy signal.
+    with contextlib.ExitStack() as stack:
+        if writing:
+            try:
+                stack.enter_context(state.locked("pages-write", timeout=2))
+            except TimeoutError:
+                return {"status": "busy", "written": False, "retry_after": 8}
+        stack.enter_context(CONCURRENCY)
         RATE.acquire()
         try:
             out = exchange({"token": token, "workspace": http.workspace, "args": data})
         except (OSError, ValueError):
-            return {"status": "outcome_unknown" if writing else "incomplete"}
+            return missing_response(writing)
     if not isinstance(out, dict) or out.get("project_id") != pid:
-        return {"status": "outcome_unknown" if writing else "incomplete"}
+        return missing_response(writing)
     base = http.root.split("/api/v1/workspaces/")[0]
     for page in out.get("results", [out]):
         if page.get("id"):
@@ -98,6 +117,7 @@ def call(http, data):
     if out.get("status") in ("created", "unchanged", "uploaded", "updated", "ok") and "description_html" in out:
         if data.get("page_id") and out.get("id") != data["page_id"]:
             return {"status": "incomplete"}
+        out["content_sha256"] = hashlib.sha256(out["description_html"].encode("utf-8")).hexdigest()
         page_history.record(http, pid, out, data)
         if writing:
             out.pop("description_html")

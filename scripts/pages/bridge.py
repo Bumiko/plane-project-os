@@ -17,11 +17,11 @@ def run(cmd, obj):
     return json.loads(result.stdout)
 
 
-def handle(payload):
+def prepare(payload):
     args = payload["args"]
     slug = os.environ["PROJECT_OS_WORKSPACE_SLUG"]
     if payload.get("workspace") != slug:
-        return {"status": "not_found_or_denied", "project_id": args["project_id"]}
+        return None, {"status": "not_found_or_denied", "project_id": args["project_id"]}
     base_url = os.environ["PROJECT_OS_PLANE_URL"].rstrip("/")
     parsed = urlsplit(base_url)
     if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
@@ -48,7 +48,7 @@ def handle(payload):
         if action != "create":
             preliminary = run(db, {**request, "prepare": True})
             if preliminary.get("status") != "ready":
-                return preliminary
+                return None, preliminary
             data = preliminary["render"]
             if action == "attach":
                 request["asset_id"] = preliminary["asset_id"]
@@ -59,6 +59,20 @@ def handle(payload):
             "--pids-limit=64", "--cpus=1.5", "-w", "/app/apps/live", "--entrypoint=node",
             "makeplane/plane-live:v1.5.1", "--input-type=module", "-e", (HERE / "editor.mjs").read_text()
         ], data)
+    return db, request
+
+
+def handle(payload):
+    pid = payload["args"]["project_id"]
+    try:
+        db, request = prepare(payload)
+    except Exception as exc:
+        print("page preparation:", type(exc).__name__, file=sys.stderr)
+        return {"project_id": pid, "status": "preparation_failed", "written": False,
+                "reason": "Page validation or editor conversion failed before saving",
+                "kind": type(exc).__name__}
+    if db is None:
+        return {**request, "project_id": pid}
     return run(db, request)
 
 
