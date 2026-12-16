@@ -205,8 +205,13 @@ def modify(http, project_id, page_id, expected_version, change, description_html
 
 
 def attachment(http, action, project_id, page_id, attachment_id="", filename="", data_base64="", text="",
-               expected_version="", change=None):
+               expected_version="", change=None, source_url="", drive_file_id="", sha256=""):
+    from . import drive, page_import
+    from .fetch import FetchError
+
     common = dict(project_id=str(UUID(project_id)), page_id=str(UUID(page_id)))
+    if action in ("list", "read") and (source_url or drive_file_id or sha256):
+        raise ValueError("source_url, drive_file_id и sha256 относятся только к upload")
     if action == "list":
         r = dispatch(http, dict(common, action="retrieve"))
         return {k: v for k, v in r.items() if k in ("attachments", "status", "version", "url", "reason")}
@@ -214,10 +219,40 @@ def attachment(http, action, project_id, page_id, attachment_id="", filename="",
         return call(http, dict(common, action="read_file", attachment_id=str(UUID(attachment_id))))
     if action != "upload":
         raise ValueError("action: list, read or upload")
+    page_import.check_sources(text, data_base64, source_url, drive_file_id)
+    page_import.checksum(sha256)
+    change = drive.scrub(change, source_url, drive_file_id)
     data = edit_args(project_id, page_id, expected_version, change)
-    raw, mime = files.decode(filename, text, data_base64)
-    return call(http, dict(data, action="attach", filename=filename, mime=mime,
-                           data_base64=base64.b64encode(raw).decode("ascii")))
+    if source_url or drive_file_id:
+        page = dispatch(http, dict(common, action="retrieve"))  # доступ до скачивания
+        if page.get("status") != "ok":
+            return {k: v for k, v in page.items() if k in ("status", "reason")} | {"written": False}
+        if page.get("access") != 0:
+            return {"status": "private_page", "reason": "Asset access is project-wide", "written": False}
+        try:
+            got = drive.remote(source_url, drive_file_id, filename)
+        except FetchError as exc:
+            return exc.payload()
+        filename = got.filename
+        raw, mime = files.decode(filename, "", base64.b64encode(got.data).decode("ascii"))
+    else:
+        raw, mime = files.decode(filename, text, data_base64)
+    digest = hashlib.sha256(raw).hexdigest()
+    hash_of = "received_text" if text else "original_file"
+    if sha256 and sha256.lower() != digest:
+        return {"status": "checksum_mismatch", "written": False, "verified": False, "hash_of": hash_of,
+                "expected_sha256": sha256.lower(), "actual_sha256": digest}
+    out = call(http, dict(data, action="attach", filename=filename, mime=mime,
+                          data_base64=base64.b64encode(raw).decode("ascii")))
+    confirmed = (out.get("attachment") or {}).get("sha256")
+    if out.get("verified") and confirmed != digest:
+        out.update(status="checksum_mismatch", verified=False)
+    if out.get("id"):
+        out["hash_of"] = hash_of
+        out["summary"] = page_import.summary(
+            out.get("name"), out.get("url"), filename, (out.get("attachment") or {}).get("size", len(raw)),
+            confirmed if out.get("verified") else None, out.get("verified"))
+    return out
 
 
 def inventory(http, pid):

@@ -19,6 +19,21 @@ sudo /opt/plane-project-os-venv/bin/pip install '.[importer]'
 
 Fill in `/etc/plane-project-os/mcp.env`, including the token and the UUID of SKILLS. Keep that file readable only by root and the service group. Set the API origin to the Plane instance itself. The optional test UUID is the one for MCPTEST.
 
+## Outbound downloads
+
+`page_import` and `page_attachment` can fetch a file from `source_url` or Google Drive. The loader accepts only HTTPS on port 443, checks every DNS answer and redirect, refuses private, loopback, link-local and the host's own addresses, follows up to five redirects, stops at 5 MiB and runs at most two downloads at a time. `PLANE_MCP_FETCH_DEADLINE` sets the overall deadline in seconds (default 45). Plane headers and tokens are never sent to the source. Allow outbound HTTPS from the service if you want this feature.
+
+### Optional: private Google Drive files
+
+Without configuration only files shared as "Anyone with the link can view" are available. For private files:
+
+1. In Google Cloud, create a service account and a JSON key, and enable the Drive API. No project roles are needed.
+2. Share the specific files or folder with the service account's email as Viewer.
+3. Store the key for the service account: `sudo install -m 0600 -o planeproject -g planeproject key.json /etc/plane-project-os/drive-sa.json`.
+4. Add `PLANE_MCP_DRIVE_CREDENTIALS=/etc/plane-project-os/drive-sa.json` (an absolute path) to `/etc/plane-project-os/mcp.env` and restart the service.
+
+The server requests only the `drive.readonly` scope, keeps the token in memory and sends it only to googleapis.com without redirects. A broken key returns `drive_misconfigured` without the path or its contents.
+
 ## Install the Pages adapter
 
 The adapter runs one short-lived process per local socket connection. The process uses Docker to invoke fixed code in the configured Plane API container and to render content with Plane's editor. The code files, socket units and configuration must remain owned and writable only by root. The MCP service account connects to the socket.

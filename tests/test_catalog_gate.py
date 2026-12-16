@@ -45,6 +45,8 @@ def test_listing(mcp):
     tools = run(go())
     assert set(tools) == EXPECTED_TOOLS
     for name, fields in (("page", {"key", "format", "limit", "include_links"}),
+                         ("page_import", {"text", "source_url", "drive_file_id"}),
+                         ("page_attachment", {"source_url", "drive_file_id", "sha256"}),
                          ("document_migrate", {"target_state_name", "target_state_id", "approve_differences"})):
         assert fields <= tools[name].inputSchema["properties"].keys()
         assert all(x in tools[name].description for x in fields)

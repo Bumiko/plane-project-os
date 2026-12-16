@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plane-project-os"
-version = "0.3.2"
+version = "0.4.0"
 description = "A source-linked project workflow for self-hosted Plane Community Edition"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -16,6 +16,9 @@ dependencies = [
     "plane-sdk==0.3.3",
     "fastmcp==3.4.11",
     "requests>=2.31",
+    # drive.py signs the Google service-account JWT (RS256).
+    "PyJWT>=2.8",
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]

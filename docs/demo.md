@@ -25,7 +25,7 @@ To reuse an attachment, call `page_attachment(action="list", project_id=..., pag
 
 A client can send `filename`, `data_base64` and the original `sha256` instead of the two attachment identifiers. Use a file-aware client or the CLI to supply the bytes. The MCP server has no access to paths on the client's computer.
 
-The supported source formats are UTF-8 TXT, MD, CSV and text PDFs. For scans, supply a prepared transcription with `--transcript`. The original file limit is 5 MiB. Escaped HTML is limited to 400,000 characters. Verify `file_sha256` against the original bytes. `text_sha256` covers extracted text normalized to LF. `content_sha256` covers UTF-8 of the stored `description_html`, including file links. `version` guards writes against stale reads.
+The supported source formats are UTF-8 TXT, MD, CSV and text PDFs. For scans, supply a prepared transcription: `transcript` in the same `page_import` call or `--transcript` in the CLI. A remote agent can pass `text`, `source_url` or `drive_file_id` instead of bytes, see [the workflow guide](workflow.md#save-files-from-a-remote-agent). The original file limit is 5 MiB. Escaped HTML is limited to 400,000 characters. Verify `file_sha256` against the original bytes. `text_sha256` covers extracted text normalized to LF. `content_sha256` covers UTF-8 of the stored `description_html`, including file links. `version` guards writes against stale reads.
 
 A server with a shared state directory serializes page mutations. If a write returns `busy`, wait for `retry_after`. An import can create its page before an attachment fails. Inspect the returned source ID and use the same key when resuming. If a response is lost, check the existing page and files before another write.
 

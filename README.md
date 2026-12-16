@@ -19,7 +19,9 @@ After reading the guide, use `project_brief` for the current focus, `page_search
 
 ## File import and navigation
 
-Use `plane-import <project-uuid> ./notes.txt --send` with the client and server at version 0.3.2. The client sends the file bytes directly to `page_import`. A connected agent can also supply a source page UUID and attachment UUID from the same project. See [the file and navigation examples](docs/demo.md). The server needs the importer extra for PDF extraction.
+Use `plane-import <project-uuid> ./notes.txt --send` with the client and server at version 0.4.0. The client sends the file bytes directly to `page_import`. A connected agent can also supply a source page UUID and attachment UUID from the same project. See [the file and navigation examples](docs/demo.md). The server needs the importer extra for PDF extraction.
+
+A remote agent can save a transcript or a file without installing anything on the user's computer. `page_import` takes exactly one source: `text` (a ready transcript with a `.txt`, `.md` or `.csv` filename), `data_base64` from a program, `source_url` (a direct HTTPS link to the file), `drive_file_id` (or a drive.google.com link in `source_url`), or an existing attachment. For a PDF scan, make one call with the scan as the source and `transcript="<ready text>"`: the page gets the text and the verified original. `page_attachment(action="upload")` accepts the same remote sources and an optional `sha256` checked before writing. Responses include a `summary` with the page URL, file name, size and the SHA-256 confirmed by the adapter. See [the workflow guide](docs/workflow.md#save-files-from-a-remote-agent).
 
 `page_index` previews or publishes a table of contents. It puts the vision and roadmap first and groups source links below them. Existing project Pages keep their URLs. Plane CE 1.5.1 restricts its page detail query to root pages, so this release leaves the native parent field untouched. The navigation Page uses Russian headings in this release.
 

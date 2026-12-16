@@ -26,6 +26,8 @@ os.environ["PLANE_MCP_STATE_DIR"] = tempfile.mkdtemp(prefix="project-os-live-")
 os.environ["PLANE_MCP_HISTORY_DIR"] = os.path.join(os.environ["PLANE_MCP_STATE_DIR"], "history")
 # Лимит Plane 60/мин на токен общий с боевым MCP и живыми агентами — тесту достаётся малая часть.
 os.environ["PLANE_MCP_RATE_PER_MIN"] = "15"
+# Как в службе: тела запросов (ссылки с подписями, base64) не пишутся в журнал.
+os.environ["LOG_PAYLOADS"] = "false"
 
 from fastmcp import Client  # noqa: E402
 from plane_mcp.server import get_stdio_mcp  # noqa: E402
@@ -348,6 +350,212 @@ async def check_import(c, pid):
                                                for row in pages.inventory(http, pid)))
 
 
+# Public files for the download checks; override when the test host cannot reach GitHub.
+README_URL = os.environ.get("PROJECT_OS_LIVE_FILE_URL",
+                            "https://raw.githubusercontent.com/makeplane/plane-mcp-server/v0.3.7/README.md")
+HTML_URL = os.environ.get("PROJECT_OS_LIVE_HTML_URL", "https://github.com/makeplane/plane-mcp-server")
+
+
+def tiny_pdf(text=None):
+    """Синтетический одностраничный PDF: с текстовым слоем или «скан» без текста."""
+    content = (f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET" if text else "0 0 m 100 100 l S").encode()
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+            b"/Resources << /Font << /F1 5 0 R >> >> >>",
+            b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offsets = b"%PDF-1.4\n", []
+    for i, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + obj + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % x for x in offsets)
+    return out + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+
+
+def transcript(marker, size=223 * 1024):
+    line = ("**Спикер 1** [00:01:02]: «Цитата» — \"кавычки\" & знаки < > `код` ёЁ; решение № 7\r\n"
+            "- пункт списка: R&D <tag> & ещё\r\n")
+    body = "﻿# Встреча MCPTEST\r\n\r\n" + marker + "\r\n\r\n"
+    n = 0
+    while len(body.encode()) < size:
+        n += 1
+        body += f"## Блок {n}\r\n" + line * 3
+    return body
+
+
+async def check_remote(c, pid):
+    """0.8.0: text, ссылка и PDF без локального клиента. Фикстуры с ключами, которые принимает cleanup_test."""
+    import base64
+    import hashlib
+    from plane_project_os import pages
+
+    if pid != SANDBOX_ID:
+        raise RuntimeError("MCPTEST only")
+    sha = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
+    hx = {k: uuid.uuid4().hex for k in ("text", "pdf", "scan", "scantr", "pair", "url", "race", "refuse", "page")}
+    imports = [h for k, h in hx.items() if k != "page"]
+    change = {"reason": "MCPTEST remote import", "agent": "live_check"}
+    marker = "Маркер-" + hx["text"]
+    text = transcript(marker)
+    raw = text.encode("utf-8")
+
+    def imp(kind, **kw):
+        return dict(project_id=pid, change=change, title="MCPTEST import & " + hx[kind], key=hx[kind], **kw)
+
+    page = {}
+    try:
+        args = imp("text", text=text, filename="meeting.md")
+        _, out = await call(c, "page_import", args)
+        summ = out.get("summary") or {}
+        check("223 КБ через page_import(text): байты и summary", out.get("verified") is True
+              and out.get("hash_of") == "received_text" and summ.get("sha256") == sha(raw) == out.get("file_sha256")
+              and summ.get("size") == len(raw) and 220 * 1024 < len(raw) and summ.get("page_url") == out["source"]["url"],
+              str({k: out.get(k) for k in ("status", "code", "reason", "verified")})[:300])
+        if out.get("verified"):
+            sid = out["source"]["id"]
+            _, got = await call(c, "page_attachment", dict(action="read", project_id=pid, page_id=sid,
+                                                          attachment_id=out["attachment"]["attachment_id"]))
+            check("оригинал расшифровки читается, SHA-256 совпал",
+                  got.get("verified") and sha(base64.b64decode(got.get("data_base64", ""))) == sha(raw))
+            _, found = await call(c, "page_search", dict(project_id=pid, text=marker))
+            check("page_search находит расшифровку", [r["id"] for r in found.get("results", [])] == [sid],
+                  str(found)[:200])
+            _, again = await call(c, "page_import", args)
+            check("повтор page_import(text) → unchanged", again.get("status") == "unchanged"
+                  and again.get("source", {}).get("id") == sid, str(again.get("status")))
+            _, clash = await call(c, "page_import", dict(args, text=text + "\r\nправка"))
+            check("конфликт ключа: страница, оба хеша, подсказка", clash.get("status") == "conflict"
+                  and clash.get("written") is False and clash.get("source", {}).get("id") == sid
+                  and clash.get("existing_sha256") == sha(raw) and clash.get("new_sha256") and clash.get("next"),
+                  str(clash.get("status")))
+
+        _, page = await call(c, "page", dict(action="create", project_id=pid, external_source=SRC,
+                                             external_id=hx["page"], name="MCPTEST R&D " + hx["page"],
+                                             description_html="<p>remote attachments</p>", change=change))
+        check("страница для вложений создана", page.get("status") == "created", str(page.get("status")))
+        if page.get("status") == "created":
+            att = dict(action="upload", project_id=pid, page_id=page["id"], change=change)
+            _, up = await call(c, "page_attachment", dict(att, text=text, filename="transcript.md",
+                                                          expected_version=page["version"]))
+            check("223 КБ через page_attachment(text)", up.get("verified") is True
+                  and up.get("hash_of") == "received_text" and (up.get("summary") or {}).get("sha256") == sha(raw),
+                  str(up.get("status")))
+            if up.get("verified"):
+                _, got = await call(c, "page_attachment", dict(action="read", project_id=pid, page_id=page["id"],
+                                                              attachment_id=up["attachment"]["attachment_id"]))
+                check("вложение-текст читается байт в байт", base64.b64decode(got.get("data_base64", "")) == raw)
+            _, stale = await call(c, "page_attachment", dict(att, text="другое " + RUN, filename="other.txt",
+                                                             expected_version=page["version"]))
+            check("устаревшая версия вложения → conflict", stale.get("status") == "conflict"
+                  and stale.get("written") is False, str(stale.get("status")))
+            _, cur = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=page["id"], format="text",
+                                                limit=10))
+            small = dict(att, text="параллельно " + RUN, filename="parallel.txt", expected_version=cur.get("version"))
+            pair = await asyncio.gather(call(c, "page_attachment", small), call(c, "page_attachment", small))
+            _, listed = await call(c, "page_attachment", dict(action="list", project_id=pid, page_id=page["id"]))
+            same = [f for f in listed.get("attachments", []) if f.get("sha256") == sha(small["text"].encode())]
+            check("две параллельные отправки → одно вложение", len(same) == 1
+                  and all(o.get("status") in ("uploaded", "unchanged", "busy") for _, o in pair),
+                  str([o.get("status") for _, o in pair]))
+            _, cur = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=page["id"], format="text",
+                                                limit=10))
+            scan = tiny_pdf()
+            _, sc = await call(c, "page_attachment", dict(att, filename="scan.pdf", expected_version=cur["version"],
+                                                          data_base64=base64.b64encode(scan).decode()))
+            check("PDF-скан приложен к странице как есть", sc.get("verified") is True
+                  and (sc.get("summary") or {}).get("sha256") == sha(scan), str(sc.get("status")))
+            _, bad = await call(c, "page_attachment", dict(att, source_url=README_URL, sha256="0" * 64,
+                                                           expected_version=cur["version"]))
+            check("ссылка с неверным sha256 → checksum_mismatch без записи",
+                  bad.get("status") == "checksum_mismatch" and bad.get("written") is False, str(bad)[:200])
+
+        pdf = tiny_pdf("MCPTEST PDF " + hx["pdf"])
+        _, tp = await call(c, "page_import", imp("pdf", filename="text.pdf", data_base64=base64.b64encode(pdf).decode()))
+        check("PDF с текстовым слоем импортирован", tp.get("verified") is True
+              and (tp.get("summary") or {}).get("sha256") == sha(pdf), str(tp.get("status")))
+        _, ns = await call(c, "page_import", imp("scan", filename="scan.pdf",
+                                                 data_base64=base64.b64encode(tiny_pdf()).decode()))
+        check("PDF-скан без transcript → no_text_layer", ns.get("status") == "no_text_layer"
+              and ns.get("written") is False and "page_attachment" in ns.get("next", "")
+              and "transcript" in ns.get("next", ""), str(ns.get("status")))
+
+        scan = tiny_pdf()
+        said = "Расшифровка скана " + hx["scantr"]
+        _, st = await call(c, "page_import", imp("scantr", filename="scan.pdf", transcript=said,
+                                                 data_base64=base64.b64encode(scan).decode()))
+        body, files = "", []
+        if st.get("verified"):
+            _, cur = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=st["source"]["id"]))
+            body, files = cur.get("description_html", ""), cur.get("attachments", [])
+        check("скан + transcript одним вызовом: текст и проверенный оригинал", st.get("verified") is True
+              and st.get("hash_of") == "original_file" and (st.get("summary") or {}).get("sha256") == sha(scan)
+              and said in body and [f.get("sha256") for f in files] == [sha(scan)], str(st.get("status")))
+
+        two = imp("pair", text="Расшифровка отдельным файлом " + hx["pair"], filename="pair.md")
+        _, first = await call(c, "page_import", two)
+        if first.get("verified"):
+            sid = first["source"]["id"]
+            _, cur = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=sid, format="text",
+                                                limit=10))
+            _, extra = await call(c, "page_attachment", dict(action="upload", project_id=pid, page_id=sid,
+                                                             change=change, filename="scan.pdf",
+                                                             expected_version=cur.get("version"),
+                                                             data_base64=base64.b64encode(scan).decode()))
+            _, again = await call(c, "page_import", two)
+            rows = [r for r in pages.inventory(PlaneHTTP.from_context(), pid)
+                    if r.get("external_id") == "source/" + hx["pair"]]
+            _, cur = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=sid))
+            check("текст → скан к той же странице → повтор page_import = unchanged",
+                  extra.get("verified") is True and again.get("status") == "unchanged"
+                  and again.get("source", {}).get("id") == sid and len(rows) == 1
+                  and len(cur.get("attachments", [])) == 2,
+                  str([extra.get("status"), again.get("status"), len(rows), len(cur.get("attachments", []))]))
+        else:
+            check("текст → скан к той же странице → повтор page_import = unchanged", False, str(first.get("status")))
+
+        _, web = await call(c, "page_import", imp("url", source_url=README_URL))
+        ws = web.get("summary") or {}
+        check("импорт по публичной HTTPS-ссылке", web.get("verified") is True and web.get("hash_of") == "original_file"
+              and ws.get("filename") == README_URL.rsplit("/", 1)[-1] and ws.get("sha256") == web.get("file_sha256"),
+              str({k: web.get(k) for k in ("status", "code", "reason")}))
+
+        race = imp("race", text="параллельный импорт " + RUN, filename="race.txt")
+        pair = await asyncio.gather(call(c, "page_import", race), call(c, "page_import", race))
+        http = PlaneHTTP.from_context()
+        rows = [r for r in pages.inventory(http, pid) if r.get("external_id") == "source/" + hx["race"]]
+        files_ok = False
+        if len(rows) == 1:
+            _, cur = await call(c, "page", dict(action="retrieve", project_id=pid, page_id=rows[0]["id"]))
+            files_ok = len(cur.get("attachments", [])) <= 1
+        check("два параллельных импорта → одна страница", len(rows) == 1 and files_ok,
+              str([o.get("status") for _, o in pair]))
+
+        for url in ("https://169.254.169.254/", "https://localhost/x.txt"):
+            _, no = await call(c, "page_import", imp("refuse", source_url=url))
+            check("отказ на внутреннем адресе " + url.split("/")[2], no.get("status") == "fetch_failed"
+                  and no.get("code") == "blocked_address" and no.get("written") is False, str(no)[:200])
+        _, html = await call(c, "page_import", imp("refuse", source_url=HTML_URL, filename="x.md"))
+        check("HTML вместо файла распознан", html.get("code") == "html_instead_of_file", str(html)[:200])
+    finally:
+        http = PlaneHTTP.from_context()
+        token = http.headers["X-Api-Key"]
+        for row in pages.inventory(http, pid):
+            for h in imports:
+                if row["external_id"] == "source/" + h and row["name"] == "MCPTEST import & " + h:
+                    r = pages.exchange({"token": token, "workspace": http.workspace, "args": dict(action="cleanup_test", project_id=pid,
+                                        fixture="import", external_id=h, page_id=row["id"])})
+                    check("удалён импорт 0.8.0 " + h[:6], r.get("status") == "clean", str(r))
+            if row.get("external_source") == SRC and row["external_id"] == hx["page"]:
+                r = pages.exchange({"token": token, "workspace": http.workspace, "args": dict(action="cleanup_test", project_id=pid,
+                                    external_id=hx["page"], page_id=row["id"])})
+                check("удалена страница вложений 0.8.0", r.get("status") == "clean", str(r))
+        left = [r for r in pages.inventory(http, pid) if r["external_id"] in {"source/" + h for h in imports}
+                or r["external_id"] == hx["page"]]
+        check("песочница чиста от фикстур 0.8.0", not left, str([r["id"] for r in left]))
+
+
 async def check_queue(c, pid):
     from plane_project_os import pages
     if pid != SANDBOX_ID:
@@ -387,13 +595,22 @@ async def main() -> None:
         catalog = {t.name: t for t in await c.list_tools()}
         names = set(catalog)
         for tool, fields in (("page", {"key", "format", "limit", "include_links"}),
+                             ("page_import", {"text", "source_url", "drive_file_id"}),
+                             ("page_attachment", {"source_url", "drive_file_id", "sha256"}),
                              ("document_migrate", {"target_state_name", "target_state_id", "approve_differences"})):
             check("fresh schema " + tool, fields <= catalog[tool].inputSchema["properties"].keys()
                   and all(x in catalog[tool].description for x in fields))
         check("каталог: 38 инструмент, свои на месте", len(names) == 38 and {"page", "page_import", "page_index", "page_search", "page_append", "project_brief", "project_current", "task_batch", "document_migrate", "write_check", "page_attachment", "page_edit", "page_history", "page_restore", "project_guide", "task_upsert", "task_search", "document_save", "document_read", "document_attach", "task_cite", "item_history", "item_restore", "project_review"} <= names,
               str(sorted(names)))
+        secret = "sig-" + RUN
+        err, bad = await call(c, "page_import", dict(project_id=pid, change={"reason": "x"},
+                                                     url="https://files.example.org/a.pdf?sig=" + secret))
+        check("неизвестный параметр url → unknown_arguments без значения", err
+              and bad.get("error") == "unknown_arguments" and secret not in json.dumps(bad)
+              and "source_url" in bad.get("allowed", []), str(bad)[:200])
         await check_pages(c, pid)
         await check_import(c, pid)
+        await check_remote(c, pid)
         await check_queue(c, pid)
 
         k1 = f"{RUN}-1"
